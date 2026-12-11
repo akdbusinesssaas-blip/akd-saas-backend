@@ -111,17 +111,10 @@ Write ONLY 1 short polite sentence (max 160 chars) asking 2 key quotation detail
 
 async function sendWhatsAppTemplate({ phoneNumberId, accessToken, to, templateName, buyerName, productName, smartQuestion }) {
   const url = `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to,
-      type: 'template',
-      template: {
+  const isHelloWorld = templateName === 'hello_world';
+  const templateObj = isHelloWorld
+    ? { name: 'hello_world', language: { code: 'en_US' } }
+    : {
         name: templateName,
         language: { code: 'en' },
         components: [
@@ -134,7 +127,19 @@ async function sendWhatsAppTemplate({ phoneNumberId, accessToken, to, templateNa
             ]
           }
         ]
-      }
+      };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to,
+      type: 'template',
+      template: templateObj
     })
   });
   const data = await res.json();
@@ -252,6 +257,38 @@ async function processIncomingLead(clientId, source, leadData) {
     await supabase.from('leads').update({ reply_status: 'failed' }).eq('id', insertedLead.id);
   }
 }
+
+app.get('/api/test-lead/:webhookToken', async (req, res) => {
+  const { webhookToken } = req.params;
+  const phone = req.query.phone;
+  if (!phone) return res.status(400).json({ error: 'Add ?phone=91XXXXXXXXXX in URL' });
+
+  const { data: integration, error } = await supabase
+    .from('integrations')
+    .select('client_id, is_enabled')
+    .eq('webhook_token', webhookToken)
+    .eq('provider', 'indiamart')
+    .single();
+
+  if (error || !integration || !integration.is_enabled) {
+    return res.status(404).json({ error: 'Invalid or inactive webhook' });
+  }
+
+  try {
+    await processIncomingLead(integration.client_id, 'indiamart', {
+      external_query_id: `TEST-${Date.now()}`,
+      buyer_name: 'Rahul Sharma',
+      buyer_phone: phone,
+      buyer_email: 'rahul@testbuyer.in',
+      product_name: 'Corrugated Packaging Boxes',
+      message: 'Need 1000 boxes for Pune delivery',
+      raw_payload: { test: true }
+    });
+    res.json({ status: 'ok', message: 'Test lead processed! Check WhatsApp and AKD Dashboard.' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/api/webhooks/indiamart/:webhookToken', async (req, res) => {
   const { webhookToken } = req.params;
