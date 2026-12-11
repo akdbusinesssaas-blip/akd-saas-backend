@@ -14,9 +14,12 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+const razorpayKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+const razorpayKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+
 const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_placeholder',
-  key_secret: process.env.RAZORPAY_KEY_SECRET || 'secret_placeholder'
+  key_id: razorpayKeyId || 'rzp_test_placeholder',
+  key_secret: razorpayKeySecret || 'secret_placeholder'
 });
 
 // 1. Razorpay Webhook
@@ -26,7 +29,7 @@ app.post(
   async (req, res) => {
     const signature = req.headers['x-razorpay-signature'];
     const expected = crypto
-      .createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET || '')
+      .createHmac('sha256', (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim())
       .update(req.body)
       .digest('hex');
 
@@ -412,8 +415,8 @@ app.post('/api/billing/create-subscription', async (req, res) => {
   try {
     const { clientId, planTier } = req.body;
     const planMap = {
-      basic: process.env.RAZORPAY_PLAN_BASIC,
-      pro: process.env.RAZORPAY_PLAN_PRO
+      basic: (process.env.RAZORPAY_PLAN_BASIC || '').trim(),
+      pro: (process.env.RAZORPAY_PLAN_PRO || '').trim()
     };
     const planId = planMap[planTier];
     if (!clientId || !planId) {
@@ -429,10 +432,12 @@ app.post('/api/billing/create-subscription', async (req, res) => {
 
     res.json({
       subscription_id: subscription.id,
-      key_id: process.env.RAZORPAY_KEY_ID
+      key_id: razorpayKeyId
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Razorpay subscription error:', err);
+    const msg = err?.error?.description || err?.message || 'Subscription creation failed';
+    res.status(500).json({ error: msg });
   }
 });
 
