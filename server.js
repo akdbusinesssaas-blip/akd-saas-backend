@@ -258,6 +258,40 @@ async function processIncomingLead(clientId, source, leadData) {
   }
 }
 
+app.get('/api/register-wa/:webhookToken', async (req, res) => {
+  const { webhookToken } = req.params;
+  const { data: integration } = await supabase
+    .from('integrations')
+    .select('client_id')
+    .eq('webhook_token', webhookToken)
+    .eq('provider', 'indiamart')
+    .single();
+
+  if (!integration) return res.status(404).json({ error: 'Invalid webhook' });
+
+  const { data: waConfig } = await supabase
+    .from('integrations')
+    .select('credentials')
+    .eq('client_id', integration.client_id)
+    .eq('provider', 'whatsapp')
+    .single();
+
+  if (!waConfig?.credentials?.phone_number_id || !waConfig?.credentials?.access_token) {
+    return res.status(400).json({ error: 'Save WhatsApp Phone Number ID & Token first' });
+  }
+
+  const resp = await fetch(`https://graph.facebook.com/v21.0/${waConfig.credentials.phone_number_id}/register`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${waConfig.credentials.access_token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ messaging_product: 'whatsapp', pin: '123456' })
+  });
+  const data = await resp.json();
+  res.status(resp.status).json(data);
+});
+
 app.get('/api/test-lead/:webhookToken', async (req, res) => {
   const { webhookToken } = req.params;
   const phone = req.query.phone;
