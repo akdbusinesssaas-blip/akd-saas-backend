@@ -655,14 +655,33 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
 
 app.post('/api/billing/create-subscription', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (!token) return res.status(401).json({ error: 'Unauthorized' });
+    const planTier = (req.body?.planTier || req.body?.plan_tier || 'basic').toLowerCase();
+    const clientId = req.body?.clientId || req.body?.client_id;
 
-    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
-    if (authErr || !user) return res.status(401).json({ error: 'Invalid session' });
+    let client = null;
+    if (clientId) {
+      const { data } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('id', clientId)
+        .single();
+      client = data;
+    } else {
+      const authHeader = req.headers.authorization || '';
+      const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (!token) return res.status(401).json({ error: 'Unauthorized' });
+      const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+      if (authErr || !user) return res.status(401).json({ error: 'Invalid session' });
+      const { data } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('owner_id', user.id)
+        .single();
+      client = data;
+    }
 
-    const planTier = (req.body?.plan_tier || 'basic').toLowerCase();
+    if (!client) return res.status(404).json({ error: 'Client record not found' });
+
     const planId =
       planTier === 'pro'
         ? (process.env.RAZORPAY_PLAN_PRO || '').trim()
@@ -672,14 +691,6 @@ app.post('/api/billing/create-subscription', async (req, res) => {
       return res.status(400).json({ error: `Razorpay plan ID missing for ${planTier}` });
     }
 
-    const { data: client } = await supabase
-      .from('clients')
-      .select('*')
-      .eq('owner_id', user.id)
-      .single();
-
-    if (!client) return res.status(404).json({ error: 'Client record not found' });
-
     const { rzp, key_id } = getRazorpayClient();
     const subscription = await rzp.subscriptions.create({
       plan_id: planId,
@@ -687,8 +698,7 @@ app.post('/api/billing/create-subscription', async (req, res) => {
       customer_notify: 1,
       notes: {
         client_id: client.id,
-        plan_tier: planTier,
-        email: user.email || ''
+        plan_tier: planTier
       }
     });
 
