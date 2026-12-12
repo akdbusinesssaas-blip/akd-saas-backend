@@ -1,155 +1,108 @@
 import 'dotenv/config';
-import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
 import cron from 'node-cron';
 import Razorpay from 'razorpay';
 import { createClient } from '@supabase/supabase-js';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 
 const app = express();
 app.use(cors());
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    }
+  })
+);
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-const razorpayKeyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-const razorpayKeySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+const genAI = process.env.GEMINI_API_KEY
+  ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY.trim())
+  : null;
 
-const razorpay = new Razorpay({
-  key_id: razorpayKeyId || 'rzp_test_placeholder',
-  key_secret: razorpayKeySecret || 'secret_placeholder'
-});
-
-// 1. Razorpay Webhook
-app.post(
-  '/api/webhooks/razorpay',
-  express.raw({ type: 'application/json' }),
-  async (req, res) => {
-    const signature = req.headers['x-razorpay-signature'];
-    const expected = crypto
-      .createHmac('sha256', (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim())
-      .update(req.body)
-      .digest('hex');
-
-    if (signature !== expected) {
-      return res.status(400).json({ error: 'Invalid Razorpay signature' });
-    }
-
-    const event = JSON.parse(req.body.toString('utf8'));
-    const sub = event?.payload?.subscription?.entity;
-    const clientId = sub?.notes?.client_id;
-    const planTier = sub?.notes?.plan_tier || 'pro';
-
-    if (clientId) {
-      if (event.event === 'subscription.activated' || event.event === 'subscription.charged') {
-        await supabase
-          .from('clients')
-          .update({
-            plan_tier: planTier,
-            is_active: true,
-            max_seats: planTier === 'pro' ? 5 : 1
-          })
-          .eq('id', clientId);
-      } else if (event.event === 'subscription.halted' || event.event === 'subscription.cancelled') {
-        await supabase.from('clients').update({ is_active: false }).eq('id', clientId);
-      }
-    }
-    res.status(200).json({ received: true });
+function getRazorpayClient() {
+  const key_id = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const key_secret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  if (!key_id || !key_secret) {
+    throw new Error('Razorpay API keys not configured on server');
   }
-);
-
-app.use(express.json());
-
-app.get('/', (req, res) => {
-  res.json({ service: 'AKD B2B Auto-Reply SaaS Backend', status: 'running' });
-});
-
-function normalizeIndianPhone(rawPhone) {
-  if (!rawPhone) return null;
-  const digits = String(rawPhone).replace(/\D/g, '');
-  if (digits.length === 10) return `91${digits}`;
-  if (digits.length === 11 && digits.startsWith('0')) return `91${digits.slice(1)}`;
-  if (digits.length >= 12) return digits;
-  return null;
+  return { rzp: new Razorpay({ key_id, key_secret }), key_id };
 }
 
-async function askGemini(prompt) {
-  if (!process.env.GEMINI_API_KEY) return '';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.4, maxOutputTokens: 250 }
-    })
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || 'Gemini API error');
-  return data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-}
-
-async function generateInitialQuestions({ companyName, businessContext, productName, buyerMessage }) {
+async function sendToGoogleDrive(payload, overrideUrl) {
+  const driveUrl = (overrideUrl || process.env.GOOGLE_DRIVE_WEBHOOK_URL || '').trim();
+  if (!driveUrl) return { ok: false, skipped: true };
   try {
-    const prompt = `You are a B2B sales assistant for "${companyName}".
-Business Info: ${businessContext || 'General B2B supplier'}
-Product: "${productName || 'your product'}"
-Buyer Message: "${buyerMessage || 'No details'}"
-Write ONLY 1 short polite sentence (max 160 chars) asking 2 key quotation details (e.g. quantity, size/grade, delivery city). No newlines, no tabs, plain text only.`;
-
-    const text = await askGemini(prompt);
-    return (
-      text.replace(/[\r\n\t]+/g, ' ').slice(0, 180) ||
-      'Please share your required quantity, size/grade, and delivery city for an exact quote.'
-    );
-  } catch {
-    return 'Please share your required quantity, size/grade, and delivery city for an exact quote.';
+    const res = await fetch(driveUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { ok: res.ok };
+    }
+  } catch (err) {
+    console.error('Google Drive sync error:', err.message);
+    return { ok: false, error: err.message };
   }
 }
 
-async function sendWhatsAppTemplate({ phoneNumberId, accessToken, to, templateName, buyerName, productName, smartQuestion }) {
-  const url = `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`;
-  const isHelloWorld = templateName === 'hello_world';
-  const templateObj = isHelloWorld
-    ? { name: 'hello_world', language: { code: 'en_US' } }
-    : {
-        name: templateName,
-        language: { code: 'en' },
-        components: [
-          {
-            type: 'body',
-            parameters: [
-              { type: 'text', text: buyerName || 'Sir/Madam' },
-              { type: 'text', text: productName || 'your enquiry' },
-              { type: 'text', text: smartQuestion }
-            ]
-          }
-        ]
-      };
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to,
-      type: 'template',
-      template: templateObj
-    })
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || 'WhatsApp API error');
-  return data?.messages?.[0]?.id || null;
+async function generateAiReply({ companyName, aiContext, buyerName, productName, message }) {
+  const fallback = `Namaste ${buyerName || 'Sir/Madam'}, thank you for your enquiry about ${productName || 'our products'} at ${companyName}. Our team will share pricing and MOQ details shortly.`;
+  if (!genAI) return fallback;
+  try {
+    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+    const prompt = `You are a polite B2B sales assistant for "${companyName}".
+Company & Product Info: ${aiContext || 'Standard B2B supplier'}.
+Buyer Name: ${buyerName || 'Customer'}
+Product Enquired: ${productName || 'Product'}
+Buyer Message: ${message || 'Interested in your product'}
+Write a concise, helpful WhatsApp reply in 2-3 short sentences (under 300 characters) mentioning MOQ/pricing if available and asking for quantity/city.`;
+    const result = await model.generateContent(prompt);
+    const reply = result?.response?.text()?.trim();
+    return reply || fallback;
+  } catch (err) {
+    console.error('Gemini error:', err.message);
+    return fallback;
+  }
 }
 
-async function sendWhatsAppText({ phoneNumberId, accessToken, to, text }) {
-  const url = `https://graph.facebook.com/v21.0/${phoneNumberId}/messages`;
-  const res = await fetch(url, {
+async function sendWhatsAppTemplate({ phoneNumberId, accessToken, templateName, toPhone, buyerName, companyName, aiReply }) {
+  const cleanPhone = String(toPhone || '').replace(/\D/g, '');
+  const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  const tpl = (templateName || 'enquiry_welcome_utility').trim();
+
+  const templatePayload =
+    tpl === 'hello_world'
+      ? {
+          name: 'hello_world',
+          language: { code: 'en_US' }
+        }
+      : {
+          name: tpl,
+          language: { code: 'en' },
+          components: [
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: (buyerName || 'Customer').slice(0, 60) },
+                { type: 'text', text: (companyName || 'AKD Partner').slice(0, 60) },
+                { type: 'text', text: (aiReply || 'Thank you for your enquiry.').slice(0, 500) }
+              ]
+            }
+          ]
+        };
+
+  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -157,433 +110,698 @@ async function sendWhatsAppText({ phoneNumberId, accessToken, to, text }) {
     },
     body: JSON.stringify({
       messaging_product: 'whatsapp',
-      to,
+      to: formattedPhone,
+      type: 'template',
+      template: templatePayload
+    })
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || 'WhatsApp API error');
+  }
+  return data;
+}
+
+async function sendWhatsAppText({ phoneNumberId, accessToken, toPhone, text }) {
+  const cleanPhone = String(toPhone || '').replace(/\D/g, '');
+  const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: formattedPhone,
       type: 'text',
       text: { body: text }
     })
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || 'WhatsApp text error');
-  return data?.messages?.[0]?.id || null;
+  if (!res.ok) {
+    throw new Error(data?.error?.message || 'WhatsApp text API error');
+  }
+  return data;
 }
 
-async function processIncomingLead(clientId, source, leadData) {
-  const { data: client } = await supabase
-    .from('clients')
-    .select('id, company_name, ai_business_context, is_active')
-    .eq('id', clientId)
-    .single();
-
-  if (!client || !client.is_active) return;
-
-  const phone = normalizeIndianPhone(leadData.buyer_phone);
-
-  const { data: insertedLead, error: insertErr } = await supabase
+async function processIncomingLead({ client, buyerName, buyerPhone, buyerEmail, productName, message, source }) {
+  const { data: leadRow, error: leadErr } = await supabase
     .from('leads')
     .insert({
-      client_id: clientId,
-      source,
-      external_query_id: String(leadData.external_query_id),
-      buyer_name: leadData.buyer_name,
-      buyer_phone: phone,
-      buyer_email: leadData.buyer_email,
-      product_name: leadData.product_name,
-      message: leadData.message,
-      raw_payload: leadData.raw_payload,
+      client_id: client.id,
+      buyer_name: buyerName || 'Buyer',
+      buyer_phone: buyerPhone || '',
+      buyer_email: buyerEmail || '',
+      product_name: productName || '-',
+      source: source || 'indiamart',
       reply_status: 'pending'
     })
     .select()
     .single();
 
-  if (insertErr) {
-    if (insertErr.code === '23505') return;
-    throw insertErr;
-  }
+  if (leadErr) throw leadErr;
 
-  if (!phone) {
-    await supabase.from('leads').update({ reply_status: 'skipped' }).eq('id', insertedLead.id);
-    return;
-  }
+  const aiReply = await generateAiReply({
+    companyName: client.company_name,
+    aiContext: client.ai_business_context,
+    buyerName,
+    productName,
+    message
+  });
 
-  const { data: waConfig } = await supabase
+  const { data: waIntegration } = await supabase
     .from('integrations')
-    .select('credentials')
-    .eq('client_id', clientId)
+    .select('*')
+    .eq('client_id', client.id)
     .eq('provider', 'whatsapp')
-    .eq('is_enabled', true)
     .single();
 
-  if (!waConfig?.credentials?.phone_number_id || !waConfig?.credentials?.access_token) {
-    await supabase.from('leads').update({ reply_status: 'skipped' }).eq('id', insertedLead.id);
-    return;
+  let replyStatus = 'skipped';
+  if (
+    client.is_active &&
+    waIntegration?.is_enabled &&
+    waIntegration?.credentials?.phone_number_id &&
+    waIntegration?.credentials?.access_token &&
+    buyerPhone
+  ) {
+    try {
+      await sendWhatsAppTemplate({
+        phoneNumberId: waIntegration.credentials.phone_number_id.trim(),
+        accessToken: waIntegration.credentials.access_token.trim(),
+        templateName: waIntegration.credentials.template_name,
+        toPhone: buyerPhone,
+        buyerName,
+        companyName: client.company_name,
+        aiReply
+      });
+      replyStatus = 'sent';
+    } catch (err) {
+      console.error('WhatsApp send failed:', err.message);
+      replyStatus = 'failed';
+    }
   }
 
-  try {
-    const smartQuestion = await generateInitialQuestions({
-      companyName: client.company_name,
-      businessContext: client.ai_business_context,
-      productName: leadData.product_name,
-      buyerMessage: leadData.message
-    });
+  await supabase.from('leads').update({ reply_status: replyStatus }).eq('id', leadRow.id);
 
-    const wamid = await sendWhatsAppTemplate({
-      phoneNumberId: waConfig.credentials.phone_number_id,
-      accessToken: waConfig.credentials.access_token,
-      to: phone,
-      templateName: waConfig.credentials.template_name || 'enquiry_welcome_utility',
-      buyerName: leadData.buyer_name,
-      productName: leadData.product_name,
-      smartQuestion
-    });
+  await sendToGoogleDrive({
+    action: 'log_chat',
+    company_name: client.company_name,
+    source: source || 'indiamart',
+    buyer_name: buyerName || 'Buyer',
+    buyer_phone: buyerPhone || '',
+    product_name: productName || '-',
+    direction: `AI Reply (${replyStatus})`,
+    message: aiReply,
+    timestamp: new Date().toLocaleString('en-IN')
+  });
 
-    await supabase.from('message_logs').insert({
-      client_id: clientId,
-      lead_id: insertedLead.id,
-      channel: 'whatsapp',
-      external_message_id: wamid,
-      message_body: `Template + AI: ${smartQuestion}`,
-      status: 'sent'
-    });
-
-    await supabase.from('leads').update({ reply_status: 'sent' }).eq('id', insertedLead.id);
-  } catch (err) {
-    await supabase.from('message_logs').insert({
-      client_id: clientId,
-      lead_id: insertedLead.id,
-      channel: 'whatsapp',
-      status: 'failed',
-      error_details: err.message
-    });
-    await supabase.from('leads').update({ reply_status: 'failed' }).eq('id', insertedLead.id);
-  }
+  return { leadId: leadRow.id, replyStatus, aiReply };
 }
 
+app.get('/', (_req, res) => {
+  res.json({ ok: true, service: 'AKD B2B SaaS Backend' });
+});
+
 app.get('/api/register-wa/:webhookToken', async (req, res) => {
-  const { webhookToken } = req.params;
-  const { data: integration } = await supabase
-    .from('integrations')
-    .select('client_id')
-    .eq('webhook_token', webhookToken)
-    .eq('provider', 'indiamart')
-    .single();
+  try {
+    const { data: imInt } = await supabase
+      .from('integrations')
+      .select('client_id')
+      .eq('webhook_token', req.params.webhookToken)
+      .single();
 
-  if (!integration) return res.status(404).json({ error: 'Invalid webhook' });
+    if (!imInt) return res.status(404).json({ error: 'Invalid webhook token' });
 
-  const { data: waConfig } = await supabase
-    .from('integrations')
-    .select('credentials')
-    .eq('client_id', integration.client_id)
-    .eq('provider', 'whatsapp')
-    .single();
+    const { data: waInt } = await supabase
+      .from('integrations')
+      .select('*')
+      .eq('client_id', imInt.client_id)
+      .eq('provider', 'whatsapp')
+      .single();
 
-  if (!waConfig?.credentials?.phone_number_id || !waConfig?.credentials?.access_token) {
-    return res.status(400).json({ error: 'Save WhatsApp Phone Number ID & Token first' });
+    const phoneId = waInt?.credentials?.phone_number_id?.trim();
+    const token = waInt?.credentials?.access_token?.trim();
+    if (!phoneId || !token) {
+      return res.status(400).json({ error: 'Save Phone Number ID and Access Token first' });
+    }
+
+    const r = await fetch(`https://graph.facebook.com/v21.0/${phoneId}/register`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ messaging_product: 'whatsapp', pin: '123456' })
+    });
+    const data = await r.json();
+    res.status(r.status).json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-
-  const resp = await fetch(`https://graph.facebook.com/v21.0/${waConfig.credentials.phone_number_id}/register`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${waConfig.credentials.access_token}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ messaging_product: 'whatsapp', pin: '123456' })
-  });
-  const data = await resp.json();
-  res.status(resp.status).json(data);
 });
 
 app.get('/api/test-lead/:webhookToken', async (req, res) => {
-  const { webhookToken } = req.params;
-  const phone = req.query.phone;
-  if (!phone) return res.status(400).json({ error: 'Add ?phone=91XXXXXXXXXX in URL' });
-
-  const { data: integration, error } = await supabase
-    .from('integrations')
-    .select('client_id, is_enabled')
-    .eq('webhook_token', webhookToken)
-    .eq('provider', 'indiamart')
-    .single();
-
-  if (error || !integration || !integration.is_enabled) {
-    return res.status(404).json({ error: 'Invalid or inactive webhook' });
-  }
-
   try {
-    await processIncomingLead(integration.client_id, 'indiamart', {
-      external_query_id: `TEST-${Date.now()}`,
-      buyer_name: 'Rahul Sharma',
-      buyer_phone: phone,
-      buyer_email: 'rahul@testbuyer.in',
-      product_name: 'Corrugated Packaging Boxes',
-      message: 'Need 1000 boxes for Pune delivery',
-      raw_payload: { test: true }
+    const { data: imInt } = await supabase
+      .from('integrations')
+      .select('client_id')
+      .eq('webhook_token', req.params.webhookToken)
+      .single();
+
+    if (!imInt) return res.status(404).json({ error: 'Invalid webhook token' });
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', imInt.client_id)
+      .single();
+
+    if (!client) return res.status(404).json({ error: 'Client not found' });
+
+    const result = await processIncomingLead({
+      client,
+      buyerName: 'Rahul Sharma',
+      buyerPhone: req.query.phone || '919029330021',
+      buyerEmail: 'rahul.demo@example.com',
+      productName: 'Corrugated Packaging Boxes',
+      message: 'Please share best price and MOQ for 1000 pcs.',
+      source: 'indiamart'
     });
-    res.json({ status: 'ok', message: 'Test lead processed! Check WhatsApp and AKD Dashboard.' });
+
+    res.json({
+      status: 'ok',
+      message: 'Test lead processed! Check WhatsApp and AKD Dashboard.',
+      ...result
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 app.post('/api/webhooks/indiamart/:webhookToken', async (req, res) => {
-  const { webhookToken } = req.params;
-  const { data: integration, error } = await supabase
-    .from('integrations')
-    .select('client_id, is_enabled')
-    .eq('webhook_token', webhookToken)
-    .eq('provider', 'indiamart')
-    .single();
+  try {
+    const { data: imInt } = await supabase
+      .from('integrations')
+      .select('client_id, is_enabled')
+      .eq('webhook_token', req.params.webhookToken)
+      .single();
 
-  if (error || !integration || !integration.is_enabled) {
-    return res.status(404).json({ error: 'Invalid or inactive webhook' });
-  }
-
-  res.status(200).json({ CODE: 200, STATUS: 'SUCCESS' });
-
-  const item = req.body?.RESPONSE || req.body;
-  if (!item?.UNIQUE_QUERY_ID) return;
-
-  setImmediate(async () => {
-    try {
-      await processIncomingLead(integration.client_id, 'indiamart', {
-        external_query_id: item.UNIQUE_QUERY_ID,
-        buyer_name: item.SENDER_NAME,
-        buyer_phone: item.SENDER_MOBILE,
-        buyer_email: item.SENDER_EMAIL,
-        product_name: item.QUERY_PRODUCT_NAME || item.SUBJECT,
-        message: item.QUERY_MESSAGE,
-        raw_payload: item
-      });
-    } catch (err) {
-      console.error('IndiaMART webhook error:', err.message);
+    if (!imInt || !imInt.is_enabled) {
+      return res.status(404).json({ error: 'Integration not found or disabled' });
     }
-  });
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', imInt.client_id)
+      .single();
+
+    if (!client) return res.status(404).json({ error: 'Client not found' });
+
+    const body = req.body?.RESPONSE || req.body || {};
+    const buyerName = body.SENDER_NAME || body.sender_name || 'IndiaMART Buyer';
+    const buyerPhone = body.SENDER_MOBILE || body.sender_mobile || '';
+    const buyerEmail = body.SENDER_EMAIL || body.sender_email || '';
+    const productName = body.QUERY_PRODUCT_NAME || body.SUBJECT || body.subject || 'Product Enquiry';
+    const message = body.QUERY_MESSAGE || body.query_message || '';
+
+    const result = await processIncomingLead({
+      client,
+      buyerName,
+      buyerPhone,
+      buyerEmail,
+      productName,
+      message,
+      source: 'indiamart'
+    });
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('IndiaMART webhook error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/webhooks/whatsapp', (req, res) => {
-  if (
-    req.query['hub.mode'] === 'subscribe' &&
-    req.query['hub.verify_token'] === process.env.WHATSAPP_VERIFY_TOKEN
-  ) {
-    return res.status(200).send(req.query['hub.challenge']);
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'akd_wa_verify_2026';
+
+  if (mode === 'subscribe' && token === verifyToken) {
+    return res.status(200).send(challenge);
   }
   return res.sendStatus(403);
 });
 
 app.post('/api/webhooks/whatsapp', async (req, res) => {
   res.sendStatus(200);
-  const value = req.body?.entry?.[0]?.changes?.[0]?.value;
-  const msg = value?.messages?.[0];
-  const phoneNumberId = value?.metadata?.phone_number_id;
-
-  if (!msg || msg.type !== 'text' || !phoneNumberId) return;
-
   try {
-    const { data: integration } = await supabase
+    const entry = req.body?.entry?.[0];
+    const change = entry?.changes?.[0]?.value;
+    const phoneNumberId = change?.metadata?.phone_number_id;
+    const msg = change?.messages?.[0];
+    if (!phoneNumberId || !msg) return;
+
+    const buyerPhone = msg.from;
+    const buyerName = change?.contacts?.[0]?.profile?.name || 'WhatsApp Buyer';
+    const textBody = msg.text?.body || '';
+
+    const { data: integrations } = await supabase
       .from('integrations')
-      .select('client_id, credentials, clients(company_name, ai_business_context, is_active)')
+      .select('*')
       .eq('provider', 'whatsapp')
-      .eq('is_enabled', true)
-      .contains('credentials', { phone_number_id: phoneNumberId })
+      .eq('is_enabled', true);
+
+    const waInt = (integrations || []).find(
+      (i) => i.credentials?.phone_number_id?.trim() === phoneNumberId
+    );
+    if (!waInt) return;
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', waInt.client_id)
       .single();
+    if (!client || !client.is_active) return;
 
-    if (!integration || !integration.clients?.is_active) return;
-
-    const { data: lastLead } = await supabase
-      .from('leads')
-      .select('id, product_name')
-      .eq('client_id', integration.client_id)
-      .eq('buyer_phone', msg.from)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .single();
-
-    const aiPrompt = `You are a B2B sales rep for "${integration.clients.company_name}".
-Catalogue & Rules: ${integration.clients.ai_business_context || 'Ask for quantity and delivery city.'}
-Product: ${lastLead?.product_name || 'Not specified'}
-Buyer replied: "${msg.text.body}"
-Reply concisely in buyer's language (English/Hinglish) under 450 characters.`;
-
-    const replyText = await askGemini(aiPrompt);
-    if (!replyText) return;
-
-    const wamid = await sendWhatsAppText({
-      phoneNumberId,
-      accessToken: integration.credentials.access_token,
-      to: msg.from,
-      text: replyText
+    await sendToGoogleDrive({
+      action: 'log_chat',
+      company_name: client.company_name,
+      source: 'whatsapp',
+      buyer_name: buyerName,
+      buyer_phone: buyerPhone,
+      product_name: 'WhatsApp Chat',
+      direction: 'Inbound (Buyer)',
+      message: textBody,
+      timestamp: new Date().toLocaleString('en-IN')
     });
 
-    if (lastLead?.id) {
-      await supabase.from('message_logs').insert({
-        client_id: integration.client_id,
-        lead_id: lastLead.id,
-        channel: 'whatsapp',
-        external_message_id: wamid,
-        message_body: replyText,
-        status: 'sent'
-      });
-    }
+    const aiReply = await generateAiReply({
+      companyName: client.company_name,
+      aiContext: client.ai_business_context,
+      buyerName,
+      productName: 'WhatsApp Enquiry',
+      message: textBody
+    });
+
+    await sendWhatsAppText({
+      phoneNumberId,
+      accessToken: waInt.credentials.access_token.trim(),
+      toPhone: buyerPhone,
+      text: aiReply
+    });
+
+    await sendToGoogleDrive({
+      action: 'log_chat',
+      company_name: client.company_name,
+      source: 'whatsapp',
+      buyer_name: buyerName,
+      buyer_phone: buyerPhone,
+      product_name: 'WhatsApp Chat',
+      direction: 'Outbound (AI Reply)',
+      message: aiReply,
+      timestamp: new Date().toLocaleString('en-IN')
+    });
   } catch (err) {
-    console.error('WhatsApp AI reply error:', err.message);
-  }
-});
-
-cron.schedule('*/2 * * * *', async () => {
-  const { data: tiClients } = await supabase
-    .from('integrations')
-    .select('id, client_id, credentials, last_synced_at')
-    .eq('provider', 'tradeindia')
-    .eq('is_enabled', true);
-
-  if (!tiClients?.length) return;
-  const today = new Date().toISOString().slice(0, 10);
-
-  for (const row of tiClients) {
-    const { api_url, user_id, profile_id, api_key } = row.credentials || {};
-    if (!api_url || !user_id || !profile_id || !api_key) continue;
-
-    try {
-      const fromDate = row.last_synced_at
-        ? new Date(row.last_synced_at).toISOString().slice(0, 10)
-        : today;
-
-      const params = new URLSearchParams({
-        userid: user_id,
-        profile_id,
-        key: api_key,
-        from_date: fromDate,
-        to_date: today
-      });
-
-      const resp = await fetch(`${api_url}?${params.toString()}`);
-      const inquiries = await resp.json();
-
-      if (Array.isArray(inquiries)) {
-        for (const inq of inquiries) {
-          await processIncomingLead(row.client_id, 'tradeindia', {
-            external_query_id: inq.rfi_id || inq.inquiry_id || `${inq.sender_mobile}-${inq.generated_date}`,
-            buyer_name: inq.sender_name,
-            buyer_phone: inq.sender_mobile,
-            buyer_email: inq.sender_email,
-            product_name: inq.subject || inq.product_name,
-            message: inq.message,
-            raw_payload: inq
-          });
-        }
-      }
-
-      await supabase
-        .from('integrations')
-        .update({ last_synced_at: new Date().toISOString() })
-        .eq('id', row.id);
-    } catch (err) {
-      console.error(`TradeIndia sync error (${row.client_id}):`, err.message);
-    }
+    console.error('WhatsApp webhook error:', err.message);
   }
 });
 
 app.post('/api/billing/create-subscription', async (req, res) => {
   try {
-    const { clientId, planTier } = req.body;
-    const planMap = {
-      basic: (process.env.RAZORPAY_PLAN_BASIC || '').trim(),
-      pro: (process.env.RAZORPAY_PLAN_PRO || '').trim()
-    };
-    const planId = planMap[planTier];
-    if (!clientId || !planId) {
-      return res.status(400).json({ error: 'Invalid clientId or planTier' });
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (!token) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { data: { user }, error: authErr } = await supabase.auth.getUser(token);
+    if (authErr || !user) return res.status(401).json({ error: 'Invalid session' });
+
+    const planTier = (req.body?.plan_tier || 'basic').toLowerCase();
+    const planId =
+      planTier === 'pro'
+        ? (process.env.RAZORPAY_PLAN_PRO || '').trim()
+        : (process.env.RAZORPAY_PLAN_BASIC || '').trim();
+
+    if (!planId) {
+      return res.status(400).json({ error: `Razorpay plan ID missing for ${planTier}` });
     }
 
-    const subscription = await razorpay.subscriptions.create({
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('owner_id', user.id)
+      .single();
+
+    if (!client) return res.status(404).json({ error: 'Client record not found' });
+
+    const { rzp, key_id } = getRazorpayClient();
+    const subscription = await rzp.subscriptions.create({
       plan_id: planId,
       total_count: 12,
       customer_notify: 1,
-      notes: { client_id: clientId, plan_tier: planTier }
+      notes: {
+        client_id: client.id,
+        plan_tier: planTier,
+        email: user.email || ''
+      }
     });
 
     res.json({
       subscription_id: subscription.id,
-      key_id: razorpayKeyId
+      key_id
     });
   } catch (err) {
-    console.error('Razorpay subscription error:', err);
     const msg = err?.error?.description || err?.message || 'Subscription creation failed';
-    res.status(500).json({ error: msg });
+    console.error('Razorpay error:', msg);
+    res.status(400).json({ error: msg });
   }
 });
 
-async function requireAdmin(req, res, next) {
-  const token = req.headers.authorization?.replace('Bearer ', '');
-  if (!token) return res.status(401).json({ error: 'Token missing' });
-  const { data: { user }, error } = await supabase.auth.getUser(token);
-  if (error || !user || user.email !== process.env.ADMIN_EMAIL) {
-    return res.status(403).json({ error: 'Access denied: Admin only' });
-  }
-  req.adminUser = user;
-  next();
-}
-
-app.get('/api/admin/overview', requireAdmin, async (req, res) => {
+app.post('/api/webhooks/razorpay', async (req, res) => {
   try {
-    const [{ data: clients }, { data: integrations }, { data: leads }, { count: sentCount }] =
-      await Promise.all([
-        supabase.from('clients').select('*').order('created_at', { ascending: false }),
-        supabase.from('integrations').select('client_id, provider, is_enabled'),
-        supabase.from('leads').select('client_id, reply_status'),
-        supabase.from('message_logs').select('*', { count: 'exact', head: true }).eq('status', 'sent')
-      ]);
+    const secret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+    const signature = req.headers['x-razorpay-signature'];
 
-    const enrichedClients = (clients || []).map((c) => {
-      const cIntegrations = (integrations || []).filter((i) => i.client_id === c.id && i.is_enabled);
-      const cLeads = (leads || []).filter((l) => l.client_id === c.id);
-      return {
-        ...c,
-        providers: cIntegrations.map((i) => i.provider),
-        total_leads: cLeads.length,
-        sent_replies: cLeads.filter((l) => l.reply_status === 'sent').length
-      };
-    });
-
-    const mrr = enrichedClients.reduce((sum, c) => {
-      if (!c.is_active) return sum;
-      if (c.plan_tier === 'basic') return sum + 799;
-      if (c.plan_tier === 'pro') return sum + 1499;
-      return sum;
-    }, 0);
-
-    res.json({
-      stats: {
-        totalClients: enrichedClients.length,
-        activePaid: enrichedClients.filter((c) => c.is_active && c.plan_tier !== 'trial').length,
-        totalLeads: (leads || []).length,
-        totalRepliesSent: sentCount || 0,
-        mrr
-      },
-      clients: enrichedClients
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.patch('/api/admin/clients/:id', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { plan_tier, is_active } = req.body;
-    const updates = {};
-    if (typeof is_active === 'boolean') updates.is_active = is_active;
-    if (plan_tier) {
-      updates.plan_tier = plan_tier;
-      updates.max_seats = plan_tier === 'pro' ? 5 : 1;
+    if (secret && signature && req.rawBody) {
+      const expected = crypto
+        .createHmac('sha256', secret)
+        .update(req.rawBody)
+        .digest('hex');
+      if (expected !== signature) {
+        return res.status(400).json({ error: 'Invalid webhook signature' });
+      }
     }
 
-    const { data, error } = await supabase.from('clients').update(updates).eq('id', id).select().single();
-    if (error) throw error;
-    res.json(data);
+    const event = req.body?.event;
+    const subEntity = req.body?.payload?.subscription?.entity;
+    const clientId = subEntity?.notes?.client_id;
+    const planTier = subEntity?.notes?.plan_tier;
+
+    if (clientId) {
+      if (event === 'subscription.activated' || event === 'subscription.charged') {
+        const tier = planTier === 'pro' ? 'pro' : 'basic';
+        await supabase
+          .from('clients')
+          .update({
+            plan_tier: tier,
+            max_seats: tier === 'pro' ? 5 : 1,
+            is_active: true,
+            razorpay_subscription_id: subEntity.id
+          })
+          .eq('id', clientId);
+      } else if (event === 'subscription.halted' || event === 'subscription.cancelled') {
+        await supabase
+          .from('clients')
+          .update({ plan_tier: 'trial', max_seats: 1 })
+          .eq('id', clientId);
+      }
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Razorpay webhook error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function verifyAdminRequest(req, res) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    res.status(401).json({ error: 'Token missing' });
+    return null;
+  }
+  const { data: { user }, error } = await supabase.auth.getUser(token);
+  const adminEmail = (process.env.ADMIN_EMAIL || 'akdbusinesssaas@gmail.com').trim().toLowerCase();
+  if (error || !user || (user.email || '').toLowerCase() !== adminEmail) {
+    res.status(403).json({ error: 'Admin access denied' });
+    return null;
+  }
+  return user;
+}
+
+async function buildAdminOverviewData() {
+  const [{ data: clients }, { data: integrations }, { data: leads }, usersResp] = await Promise.all([
+    supabase.from('clients').select('*').order('created_at', { ascending: false }),
+    supabase.from('integrations').select('*'),
+    supabase.from('leads').select('*').order('created_at', { ascending: false }),
+    supabase.auth.admin.listUsers({ page: 1, perPage: 1000 })
+  ]);
+
+  const userMap = {};
+  (usersResp?.data?.users || []).forEach((u) => {
+    userMap[u.id] = u;
+  });
+
+  const now = new Date();
+  const months12 = [];
+  const monthIndex = {};
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    const entry = { key, label, total_enquiries: 0, replied_count: 0, failed_count: 0 };
+    months12.push(entry);
+    monthIndex[key] = entry;
+  }
+
+  let totalRepliesSent = 0;
+  (leads || []).forEach((l) => {
+    if (l.reply_status === 'sent') totalRepliesSent++;
+    if (l.created_at) {
+      const d = new Date(l.created_at);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (monthIndex[key]) {
+        monthIndex[key].total_enquiries++;
+        if (l.reply_status === 'sent') monthIndex[key].replied_count++;
+        else if (l.reply_status === 'failed') monthIndex[key].failed_count++;
+      }
+    }
+  });
+
+  let mrr = 0;
+  let activePaid = 0;
+
+  const enrichedClients = (clients || []).map((c) => {
+    const owner = userMap[c.owner_id] || {};
+    const meta = owner.user_metadata || {};
+    const clientIntegrations = (integrations || []).filter((i) => i.client_id === c.id);
+    const waRow = clientIntegrations.find((i) => i.provider === 'whatsapp');
+    const clientLeads = (leads || []).filter((l) => l.client_id === c.id);
+    const sentCount = clientLeads.filter((l) => l.reply_status === 'sent').length;
+
+    if (c.is_active) {
+      if (c.plan_tier === 'basic') {
+        mrr += 799;
+        activePaid++;
+      } else if (c.plan_tier === 'pro') {
+        mrr += 1499;
+        activePaid++;
+      }
+    }
+
+    return {
+      ...c,
+      email: owner.email || '',
+      owner_name: meta.full_name || '',
+      phone: meta.phone || '',
+      website: meta.website || '',
+      providers: clientIntegrations.filter((i) => i.is_enabled).map((i) => i.provider),
+      total_leads: clientLeads.length,
+      sent_replies: sentCount,
+      whatsapp: {
+        is_enabled: waRow?.is_enabled || false,
+        phone_number_id: waRow?.credentials?.phone_number_id || '',
+        access_token: waRow?.credentials?.access_token || '',
+        template_name: waRow?.credentials?.template_name || 'enquiry_welcome_utility'
+      },
+      recent_leads: clientLeads.slice(0, 20)
+    };
+  });
+
+  return {
+    stats: {
+      mrr,
+      totalClients: enrichedClients.length,
+      activePaid,
+      totalLeads: (leads || []).length,
+      totalRepliesSent
+    },
+    monthly_stats_12m: months12,
+    clients: enrichedClients
+  };
+}
+
+app.get('/api/admin/overview', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const overview = await buildAdminOverviewData();
+    res.json(overview);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/clients/:id', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const clientId = req.params.id;
+    const {
+      company_name,
+      ai_business_context,
+      plan_tier,
+      is_active,
+      owner_name,
+      phone,
+      website,
+      whatsapp
+    } = req.body;
+
+    const { data: existingClient, error: fetchErr } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', clientId)
+      .single();
+
+    if (fetchErr || !existingClient) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+
+    const clientUpdate = {};
+    if (company_name !== undefined) clientUpdate.company_name = company_name;
+    if (ai_business_context !== undefined) clientUpdate.ai_business_context = ai_business_context;
+    if (plan_tier !== undefined) {
+      clientUpdate.plan_tier = plan_tier;
+      clientUpdate.max_seats = plan_tier === 'pro' ? 5 : 1;
+    }
+    if (is_active !== undefined) clientUpdate.is_active = is_active;
+
+    if (Object.keys(clientUpdate).length > 0) {
+      await supabase.from('clients').update(clientUpdate).eq('id', clientId);
+    }
+
+    if (
+      existingClient.owner_id &&
+      (owner_name !== undefined || phone !== undefined || website !== undefined || company_name !== undefined)
+    ) {
+      const { data: userData } = await supabase.auth.admin.getUserById(existingClient.owner_id);
+      const oldMeta = userData?.user?.user_metadata || {};
+      await supabase.auth.admin.updateUserById(existingClient.owner_id, {
+        user_metadata: {
+          ...oldMeta,
+          ...(company_name !== undefined ? { company_name } : {}),
+          ...(owner_name !== undefined ? { full_name: owner_name } : {}),
+          ...(phone !== undefined ? { phone } : {}),
+          ...(website !== undefined ? { website } : {})
+        }
+      });
+    }
+
+    if (whatsapp) {
+      await supabase.from('integrations').upsert(
+        {
+          client_id: clientId,
+          provider: 'whatsapp',
+          is_enabled: Boolean(whatsapp.is_enabled),
+          credentials: {
+            phone_number_id: (whatsapp.phone_number_id || '').trim(),
+            access_token: (whatsapp.access_token || '').trim(),
+            template_name: (whatsapp.template_name || 'enquiry_welcome_utility').trim()
+          }
+        },
+        { onConflict: 'client_id,provider' }
+      );
+    }
+
+    const overview = await buildAdminOverviewData();
+    await sendToGoogleDrive({ action: 'sync_companies', companies: overview.clients });
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/sync-drive', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const overview = await buildAdminOverviewData();
+    const result = await sendToGoogleDrive(
+      { action: 'sync_companies', companies: overview.clients },
+      req.body?.webhook_url
+    );
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Google Drive Webhook URL not configured' });
+    }
+    res.json({ ok: true, synced: overview.clients.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+cron.schedule('*/2 * * * *', async () => {
+  try {
+    const { data: tiInts } = await supabase
+      .from('integrations')
+      .select('*')
+      .eq('provider', 'tradeindia')
+      .eq('is_enabled', true);
+
+    for (const ti of tiInts || []) {
+      const creds = ti.credentials || {};
+      if (!creds.api_url || !creds.user_id || !creds.profile_id || !creds.api_key) continue;
+
+      const { data: client } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('id', ti.client_id)
+        .single();
+      if (!client || !client.is_active) continue;
+
+      const url = `${creds.api_url}?userid=${encodeURIComponent(creds.user_id)}&profile_id=${encodeURIComponent(creds.profile_id)}&key=${encodeURIComponent(creds.api_key)}`;
+      const r = await fetch(url);
+      if (!r.ok) continue;
+      const items = await r.json();
+      if (!Array.isArray(items)) continue;
+
+      for (const item of items.slice(0, 5)) {
+        const buyerPhone = item.sender_mobile || item.mobile || '';
+        const productName = item.subject || item.product_name || 'TradeIndia Enquiry';
+        if (!buyerPhone) continue;
+
+        const { data: existing } = await supabase
+          .from('leads')
+          .select('id')
+          .eq('client_id', client.id)
+          .eq('buyer_phone', buyerPhone)
+          .eq('product_name', productName)
+          .limit(1);
+
+        if (existing && existing.length > 0) continue;
+
+        await processIncomingLead({
+          client,
+          buyerName: item.sender_name || 'TradeIndia Buyer',
+          buyerPhone,
+          buyerEmail: item.sender_email || '',
+          productName,
+          message: item.message || '',
+          source: 'tradeindia'
+        });
+      }
+    }
+  } catch (err) {
+    console.error('TradeIndia cron error:', err.message);
   }
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`AKD SaaS Backend running on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`AKD SaaS Backend running on port ${PORT}`);
+});
