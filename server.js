@@ -5,7 +5,6 @@ import crypto from 'crypto';
 import cron from 'node-cron';
 import Razorpay from 'razorpay';
 import { createClient } from '@supabase/supabase-js';
-import { GoogleGenerativeAI } from '@google/generative-ai';
 
 const app = express();
 app.use(cors());
@@ -21,10 +20,6 @@ const supabase = createClient(
   process.env.SUPABASE_URL,
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
-
-const genAI = process.env.GEMINI_API_KEY
-  ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY.trim())
-  : null;
 
 function getRazorpayClient() {
   const key_id = (process.env.RAZORPAY_KEY_ID || '').trim();
@@ -58,17 +53,28 @@ async function sendToGoogleDrive(payload, overrideUrl) {
 
 async function generateAiReply({ companyName, aiContext, buyerName, productName, message }) {
   const fallback = `Namaste ${buyerName || 'Sir/Madam'}, thank you for your enquiry about ${productName || 'our products'} at ${companyName}. Our team will share pricing and MOQ details shortly.`;
-  if (!genAI) return fallback;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return fallback;
   try {
-    const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
     const prompt = `You are a polite B2B sales assistant for "${companyName}".
 Company & Product Info: ${aiContext || 'Standard B2B supplier'}.
 Buyer Name: ${buyerName || 'Customer'}
 Product Enquired: ${productName || 'Product'}
 Buyer Message: ${message || 'Interested in your product'}
 Write a concise, helpful WhatsApp reply in 2-3 short sentences (under 300 characters) mentioning MOQ/pricing if available and asking for quantity/city.`;
-    const result = await model.generateContent(prompt);
-    const reply = result?.response?.text()?.trim();
+
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }]
+        })
+      }
+    );
+    const data = await res.json();
+    const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
     return reply || fallback;
   } catch (err) {
     console.error('Gemini error:', err.message);
