@@ -4,6 +4,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import cron from 'node-cron';
 import Razorpay from 'razorpay';
+import PDFDocument from 'pdfkit';
 import { createClient } from '@supabase/supabase-js';
 
 const app = express();
@@ -51,38 +52,201 @@ async function sendToGoogleDrive(payload, overrideUrl) {
   }
 }
 
-function formatQuotationCatalog(catalog) {
+function findMatchingCatalogItem(catalog, queryText = '') {
+  if (!Array.isArray(catalog) || catalog.length === 0) return null;
+  const words = String(queryText || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+
+  if (words.length > 0) {
+    const match = catalog.find((item) => {
+      const hay = `${item.product_name || ''} ${Array.isArray(item.specifications) ? item.specifications.join(' ') : item.specification || ''}`.toLowerCase();
+      return words.some((w) => hay.includes(w));
+    });
+    if (match) return match;
+  }
+  return catalog[0];
+}
+
+function extractQuantity(text = '') {
+  const m = String(text || '').match(/(\d+(?:\.\d+)?)\s*(?:kg|gm|mtr|pcs|box|ton|ltr|ft|roll|set|pkt|pieces|units?)?/i);
+  const q = m ? Number(m[1]) : 1;
+  return q > 0 ? q : 1;
+}
+
+function generateQuotationPdfBuffer({ client, buyerName, buyerPhone, productName, message }) {
+  return new Promise((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ size: 'A4', margin: 45 });
+      const chunks = [];
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      const item = findMatchingCatalogItem(client.quotation_catalog, `${productName} ${message}`);
+      const qty = extractQuantity(message);
+      const unit = item?.unit || 'pcs';
+      const baseRate = Number(item?.price || 0);
+      const subtotal = baseRate * qty;
+      const gst = subtotal * 0.18;
+      const grandTotal = subtotal + gst;
+
+      const specsList = item
+        ? Array.isArray(item.specifications)
+          ? item.specifications.slice(0, 50)
+          : item.specification
+          ? [item.specification]
+          : []
+        : [];
+
+      doc.fontSize(20).font('Helvetica-Bold').text(client.company_name || 'AKD Partner', { align: 'left' });
+      doc.fontSize(10).font('Helvetica').fillColor('#555555').text('OFFICIAL QUOTATION', { align: 'right' });
+      doc.text(`Date: ${new Date().toLocaleDateString('en-IN')}`, { align: 'right' });
+      doc.text(`Quote No: QT-${Date.now().toString().slice(-6)}`, { align: 'right' });
+
+      doc.moveDown(1);
+      doc.moveTo(45, doc.y).lineTo(550, doc.y).strokeColor('#dddddd').stroke();
+      doc.moveDown(1);
+
+      doc.fillColor('#000000').fontSize(11).font('Helvetica-Bold').text('Quotation To:');
+      doc.font('Helvetica').fontSize(10).text(`Buyer Name: ${buyerName || 'Valued Customer'}`);
+      if (buyerPhone) doc.text(`Phone: ${buyerPhone}`);
+
+      doc.moveDown(1);
+      doc.fontSize(11).font('Helvetica-Bold').text(`Product: ${item?.product_name || productName || 'Product Enquiry'}`);
+      doc.moveDown(0.4);
+
+      if (specsList.length > 0) {
+        doc.fontSize(10).font('Helvetica-Bold').text('Specifications:');
+        doc.font('Helvetica').fontSize(9);
+        specsList.forEach((s, idx) => {
+          doc.text(`${idx + 1}. ${s}`);
+        });
+        doc.moveDown(0.8);
+      } else if (client.ai_business_context) {
+        doc.fontSize(9).font('Helvetica').text(`Details: ${client.ai_business_context}`);
+        doc.moveDown(0.8);
+      }
+
+      doc.moveTo(45, doc.y).lineTo(550, doc.y).strokeColor('#dddddd').stroke();
+      doc.moveDown(0.8);
+
+      doc.fontSize(11).font('Helvetica-Bold').text('Pricing Summary:');
+      doc.moveDown(0.3);
+      doc.font('Helvetica').fontSize(10);
+      doc.text(`Quantity: ${qty} ${unit}`);
+      doc.text(`Base Rate: Rs. ${baseRate.toFixed(2)} / ${unit}`);
+      doc.text(`Subtotal: Rs. ${subtotal.toFixed(2)}`);
+      doc.text(`GST (18%): Rs. ${gst.toFixed(2)}`);
+      doc.moveDown(0.3);
+      doc.font('Helvetica-Bold').fontSize(12).text(`Grand Total (Incl. 18% GST): Rs. ${grandTotal.toFixed(2)}`);
+
+      doc.moveDown(1.5);
+      doc.fontSize(10).font('Helvetica-Bold').fillColor('#b45309')
+        .text('Terms & Conditions:');
+      doc.font('Helvetica').fontSize(9).fillColor('#333333')
+        .text('• Loading / Forwarding / Transportation charges extra as actual.')
+        .text('• Prices are subject to order confirmation.');
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function uploadWhatsAppMedia({ phoneNumberId, accessToken, buffer, filename }) {
+  const form = new FormData();
+  form.append('messaging_product', 'whatsapp');
+  form.append('file', new Blob([buffer], { type: 'application/pdf' }), filename);
+
+  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/media`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+    body: form
+  });
+  const data = await res.json();
+  if (!res.ok || !data.id) {
+    throw new Error(data?.error?.message || 'WhatsApp media upload failed');
+  }
+  return data.id;
+}
+
+async function sendWhatsAppDocument({ phoneNumberId, accessToken, toPhone, mediaId, filename, caption }) {
+  const cleanPhone = String(toPhone || '').replace(/\D/g, '');
+  const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+
+  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: formattedPhone,
+      type: 'document',
+      document: {
+        id: mediaId,
+        filename: filename || 'Quotation.pdf',
+        caption: caption || 'Please find attached our official quotation.'
+      }
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error?.message || 'WhatsApp document send failed');
+  }
+  return data;
+}
+
+function formatQuotationCatalog(catalog, queryText = '') {
   if (!Array.isArray(catalog) || catalog.length === 0) return 'No structured catalog added.';
-  return catalog
-    .slice(0, 50)
+  const words = String(queryText || '')
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+
+  let matched = catalog.slice(0, 1000);
+  if (words.length > 0 && matched.length > 25) {
+    const scored = matched.filter((item) => {
+      const hay = `${item.product_name || ''} ${Array.isArray(item.specifications) ? item.specifications.join(' ') : item.specification || ''}`.toLowerCase();
+      return words.some((w) => hay.includes(w));
+    });
+    matched = scored.length > 0 ? scored.slice(0, 25) : matched.slice(0, 25);
+  } else {
+    matched = matched.slice(0, 25);
+  }
+
+  return matched
     .map((item, idx) => {
       const base = Number(item.price || 0);
       const withGst = (base * 1.18).toFixed(2);
-      return `${idx + 1}. Product: ${item.product_name || '-'} | Spec: ${item.specification || '-'} | Rate: Rs.${base}/${item.unit || 'pcs'} + 18% GST (Total Rs.${withGst}/${item.unit || 'pcs'})`;
+      const specs = Array.isArray(item.specifications)
+        ? item.specifications.slice(0, 50).join(', ')
+        : item.specification || '-';
+      return `${idx + 1}. Product: ${item.product_name || '-'} | Specs: ${specs} | Rate: Rs.${base}/${item.unit || 'pcs'} + 18% GST (Total Rs.${withGst}/${item.unit || 'pcs'})`;
     })
     .join('\n');
 }
 
 async function generateAiReply({ companyName, aiContext, quotationCatalog, buyerName, productName, message }) {
-  const catalogText = formatQuotationCatalog(quotationCatalog);
-  const fallback = `Namaste ${buyerName || 'Sir/Madam'}, thank you for your enquiry for ${productName || 'our product'} at ${companyName}. Price is + 18% GST. Loading / Forwarding / Transportation charges extra as actual. Please share required quantity.`;
+  const catalogText = formatQuotationCatalog(quotationCatalog, `${productName} ${message}`);
+  const fallback = `Namaste ${buyerName || 'Sir/Madam'}, thank you for your enquiry for ${productName || 'our product'} at ${companyName}. Price is + 18% GST. Loading / Forwarding / Transportation charges extra as actual.`;
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return fallback;
   try {
-    const prompt = `You are a professional B2B sales & quotation assistant for "${companyName}".
-Company & Product Info: ${aiContext || 'Standard B2B supplier'}.
-Product Quotation Catalog (Max 50 items):
+    const prompt = `You are a professional B2B sales assistant for "${companyName}".
+Company Info: ${aiContext || 'Standard B2B supplier'}.
+Catalog:
 ${catalogText}
 
-Buyer Name: ${buyerName || 'Customer'}
-Product Enquired: ${productName || 'Product'}
-Buyer Message: ${message || 'Interested in quotation'}
+Buyer: ${buyerName || 'Customer'}
+Product: ${productName || 'Product'}
+Message: ${message || 'Interested in quotation'}
 
-Rules for reply:
-1. Match the requested product/specification from the catalog if available.
-2. Clearly state: Base Price per Unit + 18% GST (and calculate Subtotal, 18% GST, and Grand Total if buyer mentioned quantity).
-3. Always include this exact line: "Note: Loading / Forwarding / Transportation charges extra as actual."
-4. Keep the WhatsApp reply clear, crisp, and under 450 characters.`;
+Write a short 2-line WhatsApp caption introducing the attached PDF Quotation, mentioning + 18% GST and "Loading / Forwarding / Transportation charges extra as actual."`;
 
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -146,29 +310,6 @@ async function sendWhatsAppTemplate({ phoneNumberId, accessToken, templateName, 
   const data = await res.json();
   if (!res.ok) {
     throw new Error(data?.error?.message || 'WhatsApp API error');
-  }
-  return data;
-}
-
-async function sendWhatsAppText({ phoneNumberId, accessToken, toPhone, text }) {
-  const cleanPhone = String(toPhone || '').replace(/\D/g, '');
-  const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-  const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to: formattedPhone,
-      type: 'text',
-      text: { body: text }
-    })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error?.message || 'WhatsApp text API error');
   }
   return data;
 }
@@ -250,6 +391,40 @@ async function processIncomingLead({ client, buyerName, buyerPhone, buyerEmail, 
 
 app.get('/', (_req, res) => {
   res.json({ ok: true, service: 'AKD B2B SaaS Backend' });
+});
+
+app.get('/api/quotation-pdf/:webhookToken', async (req, res) => {
+  try {
+    const { data: imInt } = await supabase
+      .from('integrations')
+      .select('client_id')
+      .eq('webhook_token', req.params.webhookToken)
+      .single();
+
+    if (!imInt) return res.status(404).send('Invalid webhook token');
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', imInt.client_id)
+      .single();
+
+    if (!client) return res.status(404).send('Client not found');
+
+    const pdfBuffer = await generateQuotationPdfBuffer({
+      client,
+      buyerName: req.query.buyer || 'Sample Buyer',
+      buyerPhone: req.query.phone || '',
+      productName: req.query.product || '',
+      message: req.query.qty ? `${req.query.qty} units` : '10 units'
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="Quotation.pdf"');
+    res.send(pdfBuffer);
+  } catch (err) {
+    res.status(500).send(err.message);
+  }
 });
 
 app.get('/api/register-wa/:webhookToken', async (req, res) => {
@@ -427,20 +602,39 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
       timestamp: new Date().toLocaleString('en-IN')
     });
 
-    const aiReply = await generateAiReply({
+    const accessToken = waInt.credentials.access_token.trim();
+    const pdfBuffer = await generateQuotationPdfBuffer({
+      client,
+      buyerName,
+      buyerPhone,
+      productName: textBody,
+      message: textBody
+    });
+
+    const filename = `${(client.company_name || 'AKD').replace(/\s+/g, '_')}_Quotation.pdf`;
+    const mediaId = await uploadWhatsAppMedia({
+      phoneNumberId,
+      accessToken,
+      buffer: pdfBuffer,
+      filename
+    });
+
+    const caption = await generateAiReply({
       companyName: client.company_name,
       aiContext: client.ai_business_context,
       quotationCatalog: client.quotation_catalog,
       buyerName,
-      productName: 'WhatsApp Enquiry',
+      productName: textBody,
       message: textBody
     });
 
-    await sendWhatsAppText({
+    await sendWhatsAppDocument({
       phoneNumberId,
-      accessToken: waInt.credentials.access_token.trim(),
+      accessToken,
       toPhone: buyerPhone,
-      text: aiReply
+      mediaId,
+      filename,
+      caption
     });
 
     await sendToGoogleDrive({
@@ -449,9 +643,9 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
       source: 'whatsapp',
       buyer_name: buyerName,
       buyer_phone: buyerPhone,
-      product_name: 'WhatsApp Chat',
-      direction: 'Outbound (AI Reply)',
-      message: aiReply,
+      product_name: 'PDF Quotation Sent',
+      direction: 'Outbound (PDF Quotation)',
+      message: caption,
       timestamp: new Date().toLocaleString('en-IN')
     });
   } catch (err) {
@@ -495,4 +689,342 @@ app.post('/api/billing/create-subscription', async (req, res) => {
         client_id: client.id,
         plan_tier: planTier,
         email: user.email || ''
-      
+      }
+    });
+
+    res.json({
+      subscription_id: subscription.id,
+      key_id
+    });
+  } catch (err) {
+    const msg = err?.error?.description || err?.message || 'Subscription creation failed';
+    console.error('Razorpay error:', msg);
+    res.status(400).json({ error: msg });
+  }
+});
+
+app.post('/api/webhooks/razorpay', async (req, res) => {
+  try {
+    const secret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+    const signature = req.headers['x-razorpay-signature'];
+
+    if (secret && signature && req.rawBody) {
+      const expected = crypto
+        .createHmac('sha256', secret)
+        .update(req.rawBody)
+        .digest('hex');
+      if (expected !== signature) {
+        return res.status(400).json({ error: 'Invalid webhook signature' });
+      }
+    }
+
+    const event = req.body?.event;
+    const subEntity = req.body?.payload?.subscription?.entity;
+    const clientId = subEntity?.notes?.client_id;
+    const planTier = subEntity?.notes?.plan_tier;
+
+    if (clientId) {
+      if (event === 'subscription.activated' || event === 'subscription.charged') {
+        const tier = planTier === 'pro' ? 'pro' : 'basic';
+        await supabase
+          .from('clients')
+          .update({
+            plan_tier: tier,
+            max_seats: tier === 'pro' ? 5 : 1,
+            is_active: true,
+            razorpay_subscription_id: subEntity.id
+          })
+          .eq('id', clientId);
+      } else if (event === 'subscription.halted' || event === 'subscription.cancelled') {
+        await supabase
+          .from('clients')
+          .update({ plan_tier: 'trial', max_seats: 1 })
+          .eq('id', clientId);
+      }
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Razorpay webhook error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+async function verifyAdminRequest(req, res) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    res.status(401).json({ error: 'Token missing' });
+    return null;
+  }
+  const { data: { user }, error } = await supabase.auth.getUser(token);
+  const adminEmail = (process.env.ADMIN_EMAIL || 'akdbusinesssaas@gmail.com').trim().toLowerCase();
+  if (error || !user || (user.email || '').toLowerCase() !== adminEmail) {
+    res.status(403).json({ error: 'Admin access denied' });
+    return null;
+  }
+  return user;
+}
+
+async function buildAdminOverviewData() {
+  const [{ data: clients }, { data: integrations }, { data: leads }, usersResp] = await Promise.all([
+    supabase.from('clients').select('*').order('created_at', { ascending: false }),
+    supabase.from('integrations').select('*'),
+    supabase.from('leads').select('*').order('created_at', { ascending: false }),
+    supabase.auth.admin.listUsers({ page: 1, perPage: 1000 })
+  ]);
+
+  const userMap = {};
+  (usersResp?.data?.users || []).forEach((u) => {
+    userMap[u.id] = u;
+  });
+
+  const now = new Date();
+  const months12 = [];
+  const monthIndex = {};
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+    const entry = { key, label, total_enquiries: 0, replied_count: 0, failed_count: 0 };
+    months12.push(entry);
+    monthIndex[key] = entry;
+  }
+
+  let totalRepliesSent = 0;
+  (leads || []).forEach((l) => {
+    if (l.reply_status === 'sent') totalRepliesSent++;
+    if (l.created_at) {
+      const d = new Date(l.created_at);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (monthIndex[key]) {
+        monthIndex[key].total_enquiries++;
+        if (l.reply_status === 'sent') monthIndex[key].replied_count++;
+        else if (l.reply_status === 'failed') monthIndex[key].failed_count++;
+      }
+    }
+  });
+
+  let mrr = 0;
+  let activePaid = 0;
+
+  const enrichedClients = (clients || []).map((c) => {
+    const owner = userMap[c.owner_id] || {};
+    const meta = owner.user_metadata || {};
+    const clientIntegrations = (integrations || []).filter((i) => i.client_id === c.id);
+    const waRow = clientIntegrations.find((i) => i.provider === 'whatsapp');
+    const clientLeads = (leads || []).filter((l) => l.client_id === c.id);
+    const sentCount = clientLeads.filter((l) => l.reply_status === 'sent').length;
+
+    if (c.is_active) {
+      if (c.plan_tier === 'basic') {
+        mrr += 799;
+        activePaid++;
+      } else if (c.plan_tier === 'pro') {
+        mrr += 1499;
+        activePaid++;
+      }
+    }
+
+    return {
+      ...c,
+      email: owner.email || '',
+      owner_name: meta.full_name || '',
+      phone: meta.phone || '',
+      website: meta.website || '',
+      providers: clientIntegrations.filter((i) => i.is_enabled).map((i) => i.provider),
+      total_leads: clientLeads.length,
+      sent_replies: sentCount,
+      whatsapp: {
+        is_enabled: waRow?.is_enabled || false,
+        phone_number_id: waRow?.credentials?.phone_number_id || '',
+        access_token: waRow?.credentials?.access_token || '',
+        template_name: waRow?.credentials?.template_name || 'enquiry_welcome_utility'
+      },
+      recent_leads: clientLeads.slice(0, 20)
+    };
+  });
+
+  return {
+    stats: {
+      mrr,
+      totalClients: enrichedClients.length,
+      activePaid,
+      totalLeads: (leads || []).length,
+      totalRepliesSent
+    },
+    monthly_stats_12m: months12,
+    clients: enrichedClients
+  };
+}
+
+app.get('/api/admin/overview', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const overview = await buildAdminOverviewData();
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/clients/:id', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const clientId = req.params.id;
+    const {
+      company_name,
+      ai_business_context,
+      plan_tier,
+      is_active,
+      owner_name,
+      phone,
+      website,
+      whatsapp
+    } = req.body;
+
+    const { data: existingClient, error: fetchErr } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', clientId)
+      .single();
+
+    if (fetchErr || !existingClient) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+
+    const clientUpdate = {};
+    if (company_name !== undefined) clientUpdate.company_name = company_name;
+    if (ai_business_context !== undefined) clientUpdate.ai_business_context = ai_business_context;
+    if (plan_tier !== undefined) {
+      clientUpdate.plan_tier = plan_tier;
+      clientUpdate.max_seats = plan_tier === 'pro' ? 5 : 1;
+    }
+    if (is_active !== undefined) clientUpdate.is_active = is_active;
+
+    if (Object.keys(clientUpdate).length > 0) {
+      await supabase.from('clients').update(clientUpdate).eq('id', clientId);
+    }
+
+    if (
+      existingClient.owner_id &&
+      (owner_name !== undefined || phone !== undefined || website !== undefined || company_name !== undefined)
+    ) {
+      const { data: userData } = await supabase.auth.admin.getUserById(existingClient.owner_id);
+      const oldMeta = userData?.user?.user_metadata || {};
+      await supabase.auth.admin.updateUserById(existingClient.owner_id, {
+        user_metadata: {
+          ...oldMeta,
+          ...(company_name !== undefined ? { company_name } : {}),
+          ...(owner_name !== undefined ? { full_name: owner_name } : {}),
+          ...(phone !== undefined ? { phone } : {}),
+          ...(website !== undefined ? { website } : {})
+        }
+      });
+    }
+
+    if (whatsapp) {
+      await supabase.from('integrations').upsert(
+        {
+          client_id: clientId,
+          provider: 'whatsapp',
+          is_enabled: Boolean(whatsapp.is_enabled),
+          credentials: {
+            phone_number_id: (whatsapp.phone_number_id || '').trim(),
+            access_token: (whatsapp.access_token || '').trim(),
+            template_name: (whatsapp.template_name || 'enquiry_welcome_utility').trim()
+          }
+        },
+        { onConflict: 'client_id,provider' }
+      );
+    }
+
+    const overview = await buildAdminOverviewData();
+    await sendToGoogleDrive({ action: 'sync_companies', companies: overview.clients });
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/sync-drive', async (req, res) => {
+  const admin = await verifyAdminRequest(req, res);
+  if (!admin) return;
+  try {
+    const overview = await buildAdminOverviewData();
+    const result = await sendToGoogleDrive(
+      { action: 'sync_companies', companies: overview.clients },
+      req.body?.webhook_url
+    );
+    if (!result.ok) {
+      return res.status(400).json({ error: result.error || 'Google Drive Webhook URL not configured' });
+    }
+    res.json({ ok: true, synced: overview.clients.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+cron.schedule('*/2 * * * *', async () => {
+  try {
+    const { data: tiInts } = await supabase
+      .from('integrations')
+      .select('*')
+      .eq('provider', 'tradeindia')
+      .eq('is_enabled', true);
+
+    for (const ti of tiInts || []) {
+      const creds = ti.credentials || {};
+      if (!creds.api_url || !creds.user_id || !creds.profile_id || !creds.api_key) continue;
+
+      const { data: client } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('id', ti.client_id)
+        .single();
+      if (!client || !client.is_active) continue;
+
+      const url = `${creds.api_url}?userid=${encodeURIComponent(creds.user_id)}&profile_id=${encodeURIComponent(creds.profile_id)}&key=${encodeURIComponent(creds.api_key)}`;
+      const r = await fetch(url);
+      if (!r.ok) continue;
+      const items = await r.json();
+      if (!Array.isArray(items)) continue;
+
+      for (const item of items.slice(0, 5)) {
+        const buyerPhone = item.sender_mobile || item.mobile || '';
+        const productName = item.subject || item.product_name || 'TradeIndia Enquiry';
+        if (!buyerPhone) continue;
+
+        const { data: existing } = await supabase
+          .from('leads')
+          .select('id')
+          .eq('client_id', client.id)
+          .eq('buyer_phone', buyerPhone)
+          .eq('product_name', productName)
+          .limit(1);
+
+        if (existing && existing.length > 0) continue;
+
+        await processIncomingLead({
+          client,
+          buyerName: item.sender_name || 'TradeIndia Buyer',
+          buyerPhone,
+          buyerEmail: item.sender_email || '',
+          productName,
+          message: item.message || '',
+          source: 'tradeindia'
+        });
+      }
+    }
+  } catch (err) {
+    console.error('TradeIndia cron error:', err.message);
+  }
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`AKD SaaS Backend running on port ${PORT}`);
+});
