@@ -5,7 +5,6 @@ import crypto from 'crypto';
 import cron from 'node-cron';
 import Razorpay from 'razorpay';
 import PDFDocument from 'pdfkit';
-import nodemailer from 'nodemailer';
 import { createClient } from '@supabase/supabase-js';
 
 const app = express();
@@ -76,7 +75,16 @@ function extractQuantity(text = '') {
   return q > 0 ? q : 1;
 }
 
-function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEmail, items }) {
+function generateMultiProductPdfBuffer({
+  client,
+  supplier = {},
+  buyerCompany = '',
+  buyerName = '',
+  buyerGst = '',
+  buyerPhone = '',
+  buyerEmail = '',
+  items = []
+}) {
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({ size: 'A4', margin: 40 });
@@ -85,20 +93,35 @@ function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEma
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
-      doc.fontSize(20).font('Helvetica-Bold').text(client.company_name || 'AKD Partner');
-      doc.fontSize(10).font('Helvetica').fillColor('#555555').text('OFFICIAL QUOTATION', { align: 'right' });
-      doc.text(`Date: ${new Date().toLocaleDateString('en-IN')}`, { align: 'right' });
+      const sup = { ...(client.supplier_details || {}), ...(supplier || {}) };
+
+      doc.fontSize(18).font('Helvetica-Bold').fillColor('#111111').text(client.company_name || 'AKD Partner');
+      doc.fontSize(9.5).font('Helvetica').fillColor('#444444');
+      if (sup.contact_person) doc.text(`Contact Person: ${sup.contact_person}`);
+      if (sup.gst) doc.text(`Supplier GSTIN: ${sup.gst}`);
+      if (sup.phone || sup.email) {
+        doc.text([sup.phone ? `Phone: ${sup.phone}` : '', sup.email ? `Email: ${sup.email}` : ''].filter(Boolean).join('  |  '));
+      }
+      if (sup.address) doc.text(`Address: ${sup.address}`);
+
+      doc.moveUp(2);
+      doc.fontSize(10).font('Helvetica-Bold').fillColor('#2563eb').text('OFFICIAL QUOTATION', { align: 'right' });
+      doc.fontSize(9).font('Helvetica').fillColor('#555555').text(`Date: ${new Date().toLocaleDateString('en-IN')}`, { align: 'right' });
       doc.text(`Quote No: QT-${Date.now().toString().slice(-6)}`, { align: 'right' });
 
-      doc.moveDown(0.8);
+      doc.moveDown(1.2);
       doc.moveTo(40, doc.y).lineTo(555, doc.y).strokeColor('#dddddd').stroke();
       doc.moveDown(0.8);
 
-      doc.fillColor('#000000').fontSize(11).font('Helvetica-Bold').text('Quotation To:');
-      doc.font('Helvetica').fontSize(10).text(`Buyer Name: ${buyerName || 'Valued Customer'}`);
-      if (buyerPhone) doc.text(`Phone: ${buyerPhone}`);
-      if (buyerEmail) doc.text(`Email: ${buyerEmail}`);
-      doc.moveDown(1);
+      doc.fillColor('#000000').fontSize(10.5).font('Helvetica-Bold').text('Quotation To (Buyer):');
+      doc.font('Helvetica').fontSize(9.5);
+      if (buyerCompany) doc.text(`Company: ${buyerCompany}`);
+      doc.text(`Contact Person: ${buyerName || 'Valued Customer'}`);
+      if (buyerGst) doc.text(`Buyer GSTIN: ${buyerGst}`);
+      if (buyerPhone || buyerEmail) {
+        doc.text([buyerPhone ? `Phone: ${buyerPhone}` : '', buyerEmail ? `Email: ${buyerEmail}` : ''].filter(Boolean).join('  |  '));
+      }
+      doc.moveDown(0.9);
 
       let totalBase = 0;
       let totalGst = 0;
@@ -115,7 +138,7 @@ function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEma
         totalBase += lineBase;
         totalGst += lineGst;
 
-        doc.fontSize(11).font('Helvetica-Bold').fillColor('#111111')
+        doc.fontSize(10.5).font('Helvetica-Bold').fillColor('#111111')
           .text(`${idx + 1}. ${item.product_name || 'Product'}`);
 
         const specs = Array.isArray(item.specifications)
@@ -133,7 +156,7 @@ function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEma
 
         doc.fontSize(9.5).font('Helvetica').fillColor('#000000')
           .text(`   Qty: ${qty} ${unit}  |  Rate: Rs. ${rate.toFixed(2)}/${unit}  |  Base: Rs. ${lineBase.toFixed(2)}  |  GST (${gstRate}%): Rs. ${lineGst.toFixed(2)}  |  Line Total: Rs. ${lineTotal.toFixed(2)}`);
-        doc.moveDown(0.6);
+        doc.moveDown(0.55);
       });
 
       const grandTotal = totalBase + totalGst;
@@ -141,15 +164,15 @@ function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEma
       doc.moveTo(40, doc.y).lineTo(555, doc.y).strokeColor('#dddddd').stroke();
       doc.moveDown(0.8);
 
-      doc.fontSize(11).font('Helvetica-Bold').text('Grand Summary:');
-      doc.font('Helvetica').fontSize(10);
+      doc.fontSize(10.5).font('Helvetica-Bold').text('Grand Summary:');
+      doc.font('Helvetica').fontSize(9.5);
       doc.text(`Total Base Amount: Rs. ${totalBase.toFixed(2)}`);
       doc.text(`Total GST Amount: Rs. ${totalGst.toFixed(2)}`);
-      doc.font('Helvetica-Bold').fontSize(12).text(`Grand Total (Incl. GST): Rs. ${grandTotal.toFixed(2)}`);
+      doc.font('Helvetica-Bold').fontSize(11.5).text(`Grand Total (Incl. GST): Rs. ${grandTotal.toFixed(2)}`);
 
-      doc.moveDown(1.2);
-      doc.fontSize(10).font('Helvetica-Bold').fillColor('#b45309').text('Terms & Conditions:');
-      doc.font('Helvetica').fontSize(9).fillColor('#333333')
+      doc.moveDown(1);
+      doc.fontSize(9.5).font('Helvetica-Bold').fillColor('#b45309').text('Terms & Conditions:');
+      doc.font('Helvetica').fontSize(8.5).fillColor('#333333')
         .text('• Loading / Forwarding / Transportation charges extra as actual.')
         .text('• Prices are subject to order confirmation.');
 
@@ -170,36 +193,25 @@ function generateQuotationPdfBuffer({ client, buyerName, buyerPhone, productName
 }
 
 async function sendQuotationEmails({ client, buyerName, buyerEmail, supplierEmail, pdfBuffer, grandTotal }) {
-  const smtpUser = (process.env.SMTP_EMAIL || '').trim();
-  const smtpPass = (process.env.SMTP_APP_PASSWORD || '').trim();
-  if (!smtpUser || !smtpPass) {
-    throw new Error('SMTP_EMAIL / SMTP_APP_PASSWORD not set on Render');
-  }
-
   const recipients = [buyerEmail, supplierEmail].map((e) => (e || '').trim()).filter(Boolean);
   if (recipients.length === 0) {
     throw new Error('No recipient email provided');
   }
 
-  const transporter = nodemailer.createTransport({
-    service: 'gmail',
-    auth: { user: smtpUser, pass: smtpPass }
+  const safeCompany = (client.company_name || 'AKD Partner').replace(/\s+/g, '_');
+  const result = await sendToGoogleDrive({
+    action: 'send_quotation_email',
+    recipients,
+    senderName: client.company_name || 'AKD Partner',
+    subject: `Official Quotation from ${client.company_name || 'AKD Partner'}`,
+    body: `Namaste ${buyerName || 'Sir/Madam'},\n\nPlease find attached the official quotation from ${client.company_name}.\nGrand Total (Incl. GST): Rs. ${Number(grandTotal || 0).toFixed(2)}\n\nNote: Loading / Forwarding / Transportation charges extra as actual.\n\nRegards,\n${client.company_name}`,
+    filename: `${safeCompany}_Quotation.pdf`,
+    pdfBase64: pdfBuffer.toString('base64')
   });
 
-  const safeCompany = (client.company_name || 'AKD Partner').replace(/\s+/g, '_');
-  await transporter.sendMail({
-    from: `"${client.company_name || 'AKD Partner'}" <${smtpUser}>`,
-    to: recipients.join(', '),
-    subject: `Official Quotation from ${client.company_name || 'AKD Partner'}`,
-    text: `Namaste ${buyerName || 'Sir/Madam'},\n\nPlease find attached the official quotation from ${client.company_name}.\nGrand Total (Incl. GST): Rs. ${Number(grandTotal || 0).toFixed(2)}\n\nNote: Loading / Forwarding / Transportation charges extra as actual.\n\nRegards,\n${client.company_name}`,
-    attachments: [
-      {
-        filename: `${safeCompany}_Quotation.pdf`,
-        content: pdfBuffer,
-        contentType: 'application/pdf'
-      }
-    ]
-  });
+  if (!result.ok) {
+    throw new Error(result.error || 'Apps Script email failed (Redeploy Code.gs with New version)');
+  }
 }
 
 async function uploadWhatsAppMedia({ phoneNumberId, accessToken, buffer, filename }) {
@@ -442,7 +454,20 @@ app.get('/', (_req, res) => {
 
 app.post('/api/quotation/generate', async (req, res) => {
   try {
-    const { clientId, buyerName, buyerPhone, buyerEmail, supplierEmail, items, mode, sendEmail } = req.body || {};
+    const {
+      clientId,
+      supplier,
+      buyerCompany,
+      buyerName,
+      buyerGst,
+      buyerPhone,
+      buyerEmail,
+      supplierEmail,
+      items,
+      mode,
+      sendEmail
+    } = req.body || {};
+
     if (!clientId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Select at least 1 product' });
     }
@@ -457,7 +482,10 @@ app.post('/api/quotation/generate', async (req, res) => {
 
     const pdfBuffer = await generateMultiProductPdfBuffer({
       client,
+      supplier,
+      buyerCompany,
       buyerName,
+      buyerGst,
       buyerPhone,
       buyerEmail,
       items
@@ -471,11 +499,12 @@ app.post('/api/quotation/generate', async (req, res) => {
         return sum + base + gst;
       }, 0);
 
+      const finalSupplierEmail = supplierEmail || supplier?.email || client.supplier_details?.email || '';
       await sendQuotationEmails({
         client,
         buyerName,
         buyerEmail,
-        supplierEmail,
+        supplierEmail: finalSupplierEmail,
         pdfBuffer,
         grandTotal
       });
