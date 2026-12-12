@@ -104,7 +104,7 @@ function generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, buyerEma
       let totalGst = 0;
 
       (items || []).forEach((item, idx) => {
-        const qty = Number(item.quantity || 1);
+        const qty = Number(item.qty ?? item.quantity ?? 1) || 1;
         const rate = Number(item.price || 0);
         const gstRate = Number(item.gst_rate ?? 18);
         const unit = item.unit || 'pcs';
@@ -164,8 +164,8 @@ function generateQuotationPdfBuffer({ client, buyerName, buyerPhone, productName
   const item = findMatchingCatalogItem(client.quotation_catalog, `${productName} ${message}`);
   const qty = extractQuantity(message);
   const items = item
-    ? [{ ...item, quantity: qty }]
-    : [{ product_name: productName || 'Product Enquiry', price: 0, gst_rate: 18, unit: 'pcs', quantity: qty }];
+    ? [{ ...item, qty, quantity: qty }]
+    : [{ product_name: productName || 'Product Enquiry', price: 0, gst_rate: 18, unit: 'pcs', qty, quantity: qty }];
   return generateMultiProductPdfBuffer({ client, buyerName, buyerPhone, items });
 }
 
@@ -442,7 +442,7 @@ app.get('/', (_req, res) => {
 
 app.post('/api/quotation/generate', async (req, res) => {
   try {
-    const { clientId, buyerName, buyerPhone, buyerEmail, supplierEmail, items, mode } = req.body || {};
+    const { clientId, buyerName, buyerPhone, buyerEmail, supplierEmail, items, mode, sendEmail } = req.body || {};
     if (!clientId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Select at least 1 product' });
     }
@@ -463,9 +463,10 @@ app.post('/api/quotation/generate', async (req, res) => {
       items
     });
 
-    if (mode === 'email') {
+    if (sendEmail === true || mode === 'email') {
       const grandTotal = items.reduce((sum, it) => {
-        const base = Number(it.price || 0) * Number(it.quantity || 1);
+        const qty = Number(it.qty ?? it.quantity ?? 1) || 1;
+        const base = Number(it.price || 0) * qty;
         const gst = (base * Number(it.gst_rate ?? 18)) / 100;
         return sum + base + gst;
       }, 0);
