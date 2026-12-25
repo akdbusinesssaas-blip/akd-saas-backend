@@ -674,6 +674,141 @@ app.post('/api/webhooks/indiamart/:webhookToken', async (req, res) => {
   }
 });
 
+app.post('/api/webhooks/bssangnex/:webhookToken', async (req, res) => {
+  try {
+    const token = String(req.params.webhookToken || '').trim();
+    const { data: intRow } = await supabase
+      .from('integrations')
+      .select('client_id, is_enabled')
+      .eq('webhook_token', token)
+      .single();
+
+    if (!intRow) {
+      return res.status(404).json({ ok: false, error: 'Invalid BS SANGNEX webhook token' });
+    }
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', intRow.client_id)
+      .single();
+
+    if (!client) {
+      return res.status(404).json({ ok: false, error: 'Client not found' });
+    }
+
+    const body = req.body || {};
+
+    if (body.event === 'connection_test') {
+      return res.json({
+        ok: true,
+        message: 'BS SANGNEX connected to BS Sangnex AI CRM!',
+        company_name: client.company_name
+      });
+    }
+
+    const incomingList = Array.isArray(body.leads) && body.leads.length > 0
+      ? body.leads.slice(0, 50)
+      : [body];
+
+    const results = [];
+    for (const lead of incomingList) {
+      const buyerName = lead.buyer_name || 'BS SANGNEX Buyer';
+      const buyerPhone = lead.buyer_phone || lead.buyer_mobile || '';
+      const buyerEmail = lead.buyer_email || '';
+      const productName = lead.product_name || 'Product Enquiry';
+      const qtyPart = lead.quantity ? `Qty: ${lead.quantity}. ` : '';
+      const cityPart = lead.buyer_city ? `City: ${lead.buyer_city}. ` : '';
+      const message = `${cityPart}${qtyPart}${lead.message || ''}`.trim();
+
+      const out = await processIncomingLead({
+        client,
+        buyerName,
+        buyerPhone,
+        buyerEmail,
+        productName,
+        message,
+        source: 'bs_sangnex'
+      });
+      results.push(out);
+    }
+
+    res.json({ ok: true, synced_count: results.length, results });
+  } catch (err) {
+    console.error('BS SANGNEX webhook error:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Alias supporting x-api-key header (Seller Portal v34 default webhook URL)
+app.post('/api/webhook/bssangnex', async (req, res) => {
+  try {
+    const token = String(req.headers['x-api-key'] || '').trim();
+    if (!token || token.length < 8) {
+      return res.status(401).json({ ok: false, error: 'Missing or invalid x-api-key header' });
+    }
+    const { data: intRow } = await supabase
+      .from('integrations')
+      .select('client_id, is_enabled')
+      .eq('webhook_token', token)
+      .single();
+
+    if (!intRow) {
+      return res.status(403).json({ ok: false, error: 'Invalid BS SANGNEX API Key' });
+    }
+
+    const { data: client } = await supabase
+      .from('clients')
+      .select('*')
+      .eq('id', intRow.client_id)
+      .single();
+
+    if (!client) {
+      return res.status(404).json({ ok: false, error: 'Client not found' });
+    }
+
+    const body = req.body || {};
+    if (body.event === 'connection_test') {
+      return res.json({
+        ok: true,
+        message: 'BS SANGNEX connected to BS Sangnex AI CRM!',
+        company_name: client.company_name
+      });
+    }
+
+    const incomingList = Array.isArray(body.leads) && body.leads.length > 0
+      ? body.leads.slice(0, 50)
+      : [body];
+
+    const results = [];
+    for (const lead of incomingList) {
+      const buyerName = lead.buyer_name || 'BS SANGNEX Buyer';
+      const buyerPhone = lead.buyer_phone || lead.buyer_mobile || '';
+      const buyerEmail = lead.buyer_email || '';
+      const productName = lead.product_name || 'Product Enquiry';
+      const qtyPart = lead.quantity ? `Qty: ${lead.quantity}. ` : '';
+      const cityPart = lead.buyer_city ? `City: ${lead.buyer_city}. ` : '';
+      const message = `${cityPart}${qtyPart}${lead.message || ''}`.trim();
+
+      const out = await processIncomingLead({
+        client,
+        buyerName,
+        buyerPhone,
+        buyerEmail,
+        productName,
+        message,
+        source: 'bs_sangnex'
+      });
+      results.push(out);
+    }
+
+    res.json({ ok: true, synced_count: results.length, results });
+  } catch (err) {
+    console.error('BS SANGNEX webhook error:', err.message);
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.get('/api/webhooks/whatsapp', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
