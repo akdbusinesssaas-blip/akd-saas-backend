@@ -96,7 +96,8 @@ if (!apiKey) {
 console.error('Gemini error: GEMINI_API_KEY is missing on Render');
 return '';
 }
-const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+
 for (const model of models) {
 try {
 const res = await fetch(
