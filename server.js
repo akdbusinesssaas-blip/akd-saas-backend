@@ -736,20 +736,38 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
   }
 });
 
-// Seller Reply (in Seller Language) -> Auto-Translate to Buyer Language -> Send via Meta WhatsApp Cloud API (+ Brand Footer)
+// Seller Reply (in Seller Language) -> Auto-Translate to Buyer Language -> Send via Meta Cloud API OR Manual Mode fallback (+ Brand Footer)
 app.post('/api/whatsapp/reply', async (req, res) => {
   try {
     const { clientId, leadId, buyerPhone, replyText, buyerLang, sellerLang } = req.body || {};
     if (!clientId || !buyerPhone || !replyText) return res.status(400).json({ error: 'clientId, buyerPhone and replyText are required' });
 
-    const { data: waInt } = await supabase.from('integrations').select('*').eq('client_id', clientId).eq('provider', 'whatsapp').eq('is_enabled', true).single();
-    const phoneNumberId = waInt?.credentials?.phone_number_id?.trim();
-    const accessToken = waInt?.credentials?.access_token?.trim();
-    if (!phoneNumberId || !accessToken) return res.status(400).json({ error: 'Meta WhatsApp Cloud API is not enabled for this client' });
-
     const targetLang = buyerLang || 'en';
     const translatedReply = await translateSupplierReply(replyText.trim(), sellerLang || 'hi', targetLang);
     const finalSentText = appendBrandFooter(translatedReply);
+
+    const { data: waInt } = await supabase
+      .from('integrations')
+      .select('*')
+      .eq('client_id', clientId)
+      .eq('provider', 'whatsapp')
+      .eq('is_enabled', true)
+      .single();
+
+    const phoneNumberId = waInt?.credentials?.phone_number_id?.trim();
+    const accessToken = waInt?.credentials?.access_token?.trim();
+
+    if (!phoneNumberId || !accessToken) {
+      return res.json({
+        ok: true,
+        mode: 'manual',
+        buyer_lang: targetLang,
+        original_reply: replyText.trim(),
+        translated_text: finalSentText,
+        sent_text: finalSentText
+      });
+    }
+
     await sendWhatsAppText({ phoneNumberId, accessToken, toPhone: buyerPhone, text: finalSentText });
 
     await supabase.from('message_logs').insert({
@@ -764,6 +782,7 @@ app.post('/api/whatsapp/reply', async (req, res) => {
     if (leadId) await supabase.from('leads').update({ reply_status: 'sent' }).eq('id', leadId);
     return res.json({
       ok: true,
+      mode: 'cloud_api',
       buyer_lang: targetLang,
       original_reply: replyText.trim(),
       translated_text: finalSentText,
