@@ -22,6 +22,23 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
+const BRAND_FOOTER = '_Powered by BS Sangnex AI CRM_';
+const BRAND_FOOTER_INLINE = 'Powered by BS Sangnex AI CRM';
+
+function appendBrandFooter(text = '') {
+  const clean = String(text || '').trim();
+  if (!clean) return BRAND_FOOTER;
+  if (clean.toLowerCase().includes('powered by bs sangnex ai crm')) return clean;
+  return `${clean}\n\n${BRAND_FOOTER}`;
+}
+
+function appendTemplateBrandFooter(text = '') {
+  const clean = String(text || 'Thank you for your enquiry.').replace(/\s+/g, ' ').trim();
+  if (clean.toLowerCase().includes('powered by bs sangnex ai crm')) return clean.slice(0, 900);
+  const suffix = ` — ${BRAND_FOOTER_INLINE}`;
+  return `${clean.slice(0, 900 - suffix.length)}${suffix}`;
+}
+
 const LANG_NAMES = {
   hi: 'Hindi',
   hinglish: 'Hinglish (Hindi in Roman English)',
@@ -127,6 +144,7 @@ ${text}`;
 async function sendWhatsAppText({ phoneNumberId, accessToken, toPhone, text }) {
   const cleanPhone = String(toPhone || '').replace(/\D/g, '');
   const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  const finalBody = appendBrandFooter(text);
   const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
@@ -134,7 +152,7 @@ async function sendWhatsAppText({ phoneNumberId, accessToken, toPhone, text }) {
       messaging_product: 'whatsapp',
       to: formattedPhone,
       type: 'text',
-      text: { body: text }
+      text: { body: finalBody }
     })
   });
   const data = await res.json();
@@ -250,7 +268,7 @@ async function sendQuotationEmails({ client, buyerName, buyerEmail, supplierEmai
     recipients,
     senderName: client.company_name || 'BS Sangnex Partner',
     subject: `Official Quotation from ${client.company_name || 'BS Sangnex Partner'}`,
-    body: `Namaste ${buyerName || 'Sir/Madam'},\n\nPlease find attached the official quotation from ${client.company_name}.\nGrand Total (Incl. GST): Rs. ${Number(grandTotal || 0).toFixed(2)}\n\nNote: Loading / Forwarding / Transportation charges extra as actual.\n\nRegards,\n${client.company_name}`,
+    body: `Namaste ${buyerName || 'Sir/Madam'},\n\nPlease find attached the official quotation from ${client.company_name}.\nGrand Total (Incl. GST): Rs. ${Number(grandTotal || 0).toFixed(2)}\n\nNote: Loading / Forwarding / Transportation charges extra as actual.\n\nRegards,\n${client.company_name}\n\nPowered by BS Sangnex AI CRM`,
     filename: `${safeCompany}_Quotation.pdf`,
     pdfBase64: pdfBuffer.toString('base64')
   });
@@ -274,6 +292,7 @@ async function uploadWhatsAppMedia({ phoneNumberId, accessToken, buffer, filenam
 async function sendWhatsAppDocument({ phoneNumberId, accessToken, toPhone, mediaId, filename, caption }) {
   const cleanPhone = String(toPhone || '').replace(/\D/g, '');
   const formattedPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+  const finalCaption = appendBrandFooter(caption || 'Please find attached our official quotation.');
   const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
@@ -281,7 +300,7 @@ async function sendWhatsAppDocument({ phoneNumberId, accessToken, toPhone, media
       messaging_product: 'whatsapp',
       to: formattedPhone,
       type: 'document',
-      document: { id: mediaId, filename: filename || 'Quotation.pdf', caption: caption || 'Please find attached our official quotation.' }
+      document: { id: mediaId, filename: filename || 'Quotation.pdf', caption: finalCaption }
     })
   });
   const data = await res.json();
@@ -346,7 +365,7 @@ async function sendWhatsAppTemplate({ phoneNumberId, accessToken, templateName, 
           parameters: [
             { type: 'text', text: (buyerName || 'Customer').slice(0, 60) },
             { type: 'text', text: (companyName || 'BS Sangnex Partner').slice(0, 60) },
-            { type: 'text', text: (aiReply || 'Thank you for your enquiry.').slice(0, 500) }
+            { type: 'text', text: appendTemplateBrandFooter(aiReply) }
           ]
         }]
       };
@@ -428,7 +447,7 @@ async function processIncomingLead({ client, buyerName, buyerPhone, buyerEmail, 
     buyer_phone: buyerPhone || '',
     product_name: productName || '-',
     direction: `AI Reply (${replyStatus})`,
-    message: aiReply,
+    message: appendBrandFooter(aiReply),
     timestamp: new Date().toLocaleString('en-IN')
   });
 
@@ -639,7 +658,6 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
     const sellerLang = client.preferred_language || 'hi';
     const { detected_lang, translated } = await detectAndTranslateMessage(textBody, sellerLang);
 
-    // Save/Update Lead with bilingual data
     const { data: existingLeads } = await supabase
       .from('leads')
       .select('id')
@@ -691,7 +709,7 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
       timestamp: new Date().toLocaleString('en-IN')
     });
 
-    // Auto PDF Quotation + Bilingual Caption
+    // Auto PDF Quotation + Bilingual Caption (+ BS Sangnex AI CRM footer)
     const accessToken = waInt.credentials.access_token.trim();
     const pdfBuffer = await generateQuotationPdfBuffer({ client, buyerName, buyerPhone, productName: translated, message: translated });
     const filename = `${(client.company_name || 'BS_Sangnex').replace(/\s+/g, '_')}_Quotation.pdf`;
@@ -710,7 +728,7 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
       buyer_phone: buyerPhone,
       product_name: 'PDF Quotation Sent',
       direction: `Outbound (${detected_lang})`,
-      message: finalCaption,
+      message: appendBrandFooter(finalCaption),
       timestamp: new Date().toLocaleString('en-IN')
     });
   } catch (err) {
@@ -718,7 +736,7 @@ app.post('/api/webhooks/whatsapp', async (req, res) => {
   }
 });
 
-// Seller Reply (in Seller Language) -> Auto-Translate to Buyer Language -> Send via Meta WhatsApp Cloud API
+// Seller Reply (in Seller Language) -> Auto-Translate to Buyer Language -> Send via Meta WhatsApp Cloud API (+ Brand Footer)
 app.post('/api/whatsapp/reply', async (req, res) => {
   try {
     const { clientId, leadId, buyerPhone, replyText, buyerLang, sellerLang } = req.body || {};
@@ -731,7 +749,8 @@ app.post('/api/whatsapp/reply', async (req, res) => {
 
     const targetLang = buyerLang || 'en';
     const translatedReply = await translateSupplierReply(replyText.trim(), sellerLang || 'hi', targetLang);
-    await sendWhatsAppText({ phoneNumberId, accessToken, toPhone: buyerPhone, text: translatedReply });
+    const finalSentText = appendBrandFooter(translatedReply);
+    await sendWhatsAppText({ phoneNumberId, accessToken, toPhone: buyerPhone, text: finalSentText });
 
     await supabase.from('message_logs').insert({
       client_id: clientId,
@@ -739,11 +758,17 @@ app.post('/api/whatsapp/reply', async (req, res) => {
       direction: 'outbound',
       buyer_lang: targetLang,
       original_text: replyText.trim(),
-      translated_text: translatedReply
+      translated_text: finalSentText
     });
 
     if (leadId) await supabase.from('leads').update({ reply_status: 'sent' }).eq('id', leadId);
-    return res.json({ ok: true, buyer_lang: targetLang, original_reply: replyText.trim(), sent_text: translatedReply });
+    return res.json({
+      ok: true,
+      buyer_lang: targetLang,
+      original_reply: replyText.trim(),
+      translated_text: finalSentText,
+      sent_text: finalSentText
+    });
   } catch (err) {
     console.error('WhatsApp reply error:', err.message);
     return res.status(500).json({ error: err.message });
