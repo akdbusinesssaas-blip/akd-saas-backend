@@ -501,7 +501,9 @@ async function generateMultiProductPdfBuffer({ client, supplier = {}, buyerCompa
         const lw = doc.widthOfString(linkTxt);
         const sx = (W - (pw + lw)) / 2;
         doc.font('Helvetica').fontSize(7.4).fillColor(SLATE_500).text(prefix, sx, fY, { lineBreak: false });
-        doc.font('Helvetica-Bold').fontSize(7.4).fillColor(BLUE).text(linkTxt, sx + pw, fY, { link: 'https://bssangnex.info', underline: false, lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(7.4).fillColor(BLUE).text(linkTxt, sx + pw, fY, { lineBreak: false });
+doc.link(sx + pw, fY - 1, lw, 11, 'https://bssangnex.info');
+
       }
 
       doc.end();
