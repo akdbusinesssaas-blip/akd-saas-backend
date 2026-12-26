@@ -97,7 +97,6 @@ console.error('Gemini error: GEMINI_API_KEY is missing on Render');
 return '';
 }
 const models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
-
 for (const model of models) {
 try {
 const res = await fetch(
@@ -655,6 +654,42 @@ return { leadId: leadRow.id, replyStatus, aiReply, buyerLang: detected_lang, tra
 }
 app.get('/', (_req, res) => {
 res.json({ ok: true, service: 'BS Sangnex AI CRM Backend' });
+});
+app.post('/api/ai/generate-specs', async (req, res) => {
+try {
+const { productName, unit, hint, existingSpecs } = req.body || {};
+const cleanName = String(productName || '').trim();
+if (!cleanName) return res.status(400).json({ error: 'Please enter a Product Name first.' });
+const prompt = `Generate concise, professional B2B product specifications for an Indian supplier quotation.
+Product Name: ${cleanName}
+Unit: ${String(unit || 'pcs').trim()}
+Extra Hint/Notes: ${String(hint || existingSpecs || 'None').trim()}
+
+Rules:
+- Return 8 to 12 practical specification lines suitable for a GST quotation PDF.
+- Format each item as "Label: Value" (short, crisp, industry-standard, English only).
+- Do NOT invent specific brand names, phone numbers, or fake certifications. Use realistic standard ranges or placeholders like "(As per order)" where buyer-specific.
+- Suggest the typical Indian GST rate number (0, 5, 12, 18, or 28).
+- Return ONLY valid JSON in this exact shape:
+{"specifications":["Material: ...","Size/Dimensions: ..."],"suggested_gst_rate":18}`;
+const raw = await callGeminiText(prompt, 0.25);
+if (!raw) return res.status(502).json({ error: 'AI service did not respond. Please try again.' });
+const match = raw.match(/\{[\s\S]*\}/);
+let parsed = null;
+if (match) {
+try { parsed = JSON.parse(match[0]); } catch (_e) { parsed = null; }
+}
+const specs = Array.isArray(parsed?.specifications)
+? parsed.specifications.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 50)
+: raw.split('\n').map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim()).filter((l) => l && l.includes(':')).slice(0, 20);
+const rawGst = Number(parsed?.suggested_gst_rate);
+const suggestedGst = [0, 5, 12, 18, 28].includes(rawGst) ? rawGst : 18;
+if (specs.length === 0) return res.status(502).json({ error: 'Could not generate specifications. Try adding a clearer product name.' });
+return res.json({ ok: true, specifications: specs, suggested_gst_rate: suggestedGst });
+} catch (err) {
+console.error('AI generate-specs error:', err.message);
+return res.status(500).json({ error: err.message });
+}
 });
 app.post('/api/quotation/generate', async (req, res) => {
 try {
