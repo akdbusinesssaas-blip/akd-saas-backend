@@ -1052,6 +1052,36 @@ if (clientId) {
 if (event === 'subscription.activated' || event === 'subscription.charged') {
 const tier = planTier === 'pro' ? 'pro' : 'basic';
 await supabase.from('clients').update({ plan_tier: tier, max_seats: tier === 'pro' ? 5 : 1, is_active: true, razorpay_subscription_id: subEntity.id }).eq('id', clientId);
+try {
+const { data: paidClient } = await supabase.from('clients').select('company_name, supplier_details').eq('id', clientId).single();
+const payEntity = req.body?.payload?.payment?.entity || {};
+const amountInr = payEntity.amount ? `Rs. ${(Number(payEntity.amount) / 100).toFixed(2)}` : (tier === 'pro' ? 'Pro Plan' : 'Basic Plan');
+const payId = payEntity.id || subEntity.id || '-';
+const sellerEmail = (payEntity.email || paidClient?.supplier_details?.email || '').trim();
+const adminEmail = (process.env.ADMIN_EMAIL || '').trim();
+const companyLabel = paidClient?.company_name || 'BS Sangnex Seller';
+const nowStr = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+if (adminEmail) {
+await sendToGoogleDrive({
+action: 'send_quotation_email',
+recipients: [adminEmail],
+senderName: 'BS Sangnex AI CRM',
+subject: `Payment Received: ${companyLabel} (${tier.toUpperCase()}) - ${amountInr}`,
+body: `New subscription payment received!\n\nCompany: ${companyLabel}\nPlan: ${tier.toUpperCase()}\nAmount: ${amountInr}\nPayment/Sub ID: ${payId}\nSeller Email: ${sellerEmail || '-'}\nEvent: ${event}\nTime: ${nowStr}`
+});
+}
+if (sellerEmail) {
+await sendToGoogleDrive({
+action: 'send_quotation_email',
+recipients: [sellerEmail],
+senderName: 'BS Sangnex AI CRM',
+subject: `Payment Confirmed: BS Sangnex AI CRM (${tier.toUpperCase()} Plan)`,
+body: `Hello ${companyLabel},\n\nThank you! Your payment has been confirmed and your ${tier.toUpperCase()} Plan is now active.\n\nAmount Paid: ${amountInr}\nPayment/Sub ID: ${payId}\nDate: ${nowStr}\n\nDashboard: https://bssangnex.info/dashboard\n\nRegards,\nBS Sangnex AI CRM Team`
+});
+}
+} catch (notifyErr) {
+console.error('Payment email alert skipped:', notifyErr.message);
+}
 } else if (event === 'subscription.halted' || event === 'subscription.cancelled') {
 await supabase.from('clients').update({ plan_tier: 'trial', max_seats: 1 }).eq('id', clientId);
 }
