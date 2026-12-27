@@ -202,10 +202,14 @@ return q > 0 ? q : 1;
 async function generateMultiProductPdfBuffer({ client, supplier = {}, buyerCompany = '', buyerName = '', buyerGst = '', buyerPhone = '', buyerEmail = '', items = [] }) {
 const sup = { ...(client.supplier_details || {}), ...(supplier || {}) };
 const letterheadMode = ['header_banner', 'full_page'].includes(sup.letterhead_mode) ? sup.letterhead_mode : 'default';
+const brandingEnabled = sup.use_branding !== false;
+const wantLogo = brandingEnabled && sup.show_logo !== false && Boolean(sup.logo_url);
+const wantLetterhead = brandingEnabled && sup.show_letterhead !== false && letterheadMode !== 'default' && Boolean(sup.letterhead_url);
+const wantSignature = brandingEnabled && sup.show_signature !== false && Boolean(sup.signature_url);
 const [logoBuf, letterheadBuf, signatureBuf] = await Promise.all([
-sup.logo_url ? fetchImageBuffer(sup.logo_url) : Promise.resolve(null),
-letterheadMode !== 'default' && sup.letterhead_url ? fetchImageBuffer(sup.letterhead_url) : Promise.resolve(null),
-sup.signature_url ? fetchImageBuffer(sup.signature_url) : Promise.resolve(null)
+wantLogo ? fetchImageBuffer(sup.logo_url) : Promise.resolve(null),
+wantLetterhead ? fetchImageBuffer(sup.letterhead_url) : Promise.resolve(null),
+wantSignature ? fetchImageBuffer(sup.signature_url) : Promise.resolve(null)
 ]);
 const effectiveMode = letterheadMode === 'full_page' && letterheadBuf
 ? 'full_page'
@@ -258,11 +262,17 @@ doc.font('Helvetica-Bold').fontSize(8.2).fillColor(NAVY).text(`Quote No: ${quote
 return barY + 38;
 }
 if (effectiveMode === 'header_banner') {
+let bannerDrawH = 104;
 try {
-doc.image(letterheadBuf, 0, 0, { fit: [W, 108], align: 'center', valign: 'center' });
-} catch (_e) { /* skip */ }
-doc.rect(0, 108, W, 3).fill(BLUE);
-const barY = 118;
+const imgObj = doc.openImage(letterheadBuf);
+const aspect = imgObj.width && imgObj.height ? imgObj.height / imgObj.width : 0.18;
+bannerDrawH = Math.min(138, Math.max(56, Math.round(W * aspect)));
+doc.image(imgObj, 0, 0, { width: W, height: bannerDrawH });
+} catch (_e) {
+try { doc.image(letterheadBuf, 0, 0, { width: W }); } catch (_e2) { /* skip */ }
+}
+doc.rect(0, bannerDrawH, W, 3).fill(BLUE);
+const barY = bannerDrawH + 10;
 doc.rect(M, barY, CW, 24).fill(SLATE_50);
 doc.rect(M, barY, CW, 24).strokeColor(SLATE_200).lineWidth(0.6).stroke();
 doc.font('Helvetica-Bold').fontSize(8.5).fillColor(BLUE).text('OFFICIAL QUOTATION', M + 10, barY + 7.5, { width: 150, lineBreak: false });
@@ -368,7 +378,7 @@ const specs = Array.isArray(item.specifications)
 : item.specification
 ? [item.specification]
 : [];
-const specsText = specs.map((s, sIdx) => `• Spec ${sIdx + 1}: ${s}`).join('\n');
+const specsText = specs.map((s) => `• ${String(s).replace(/^spec\s*\d+\s*[:\-]\s*/i, '').trim()}`).join('\n');
 doc.font('Helvetica').fontSize(7.4);
 const specsH = specs.length > 0 ? doc.heightOfString(specsText, { width: cols[1].w - 18 }) + 6 : 0;
 const rowH = Math.max(30, 22 + specsH);
@@ -698,6 +708,19 @@ if (!clientId || !Array.isArray(items) || items.length === 0) return res.status(
 const { data: client } = await supabase.from('clients').select('*').eq('id', clientId).single();
 if (!client) return res.status(404).json({ error: 'Client not found' });
 const pdfBuffer = await generateMultiProductPdfBuffer({ client, supplier, buyerCompany, buyerName, buyerGst, buyerPhone, buyerEmail, items });
+if (mode === 'pdf_link') {
+const safeName = `${(client.company_name || 'BS_Sangnex').replace(/[^a-zA-Z0-9_-]/g, '_')}_QT_${Date.now().toString().slice(-6)}.pdf`;
+const storagePath = `quotations/${client.id}/${safeName}`;
+let pdfUrl = '';
+try {
+const { error: upErr } = await supabase.storage.from('brand-assets').upload(storagePath, pdfBuffer, { contentType: 'application/pdf', upsert: true });
+if (!upErr) {
+const { data: pubData } = supabase.storage.from('brand-assets').getPublicUrl(storagePath);
+pdfUrl = pubData?.publicUrl || '';
+}
+} catch (_e) { /* graceful fallback */ }
+return res.json({ ok: true, pdfUrl, filename: safeName });
+}
 if (sendEmail === true || mode === 'email') {
 const grandTotal = items.reduce((sum, it) => {
 const qty = Number(it.qty ?? it.quantity ?? 1) || 1;
