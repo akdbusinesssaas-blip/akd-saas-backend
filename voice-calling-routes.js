@@ -140,13 +140,15 @@ router.post('/api/voice/log-call', async (req, res) => {
   if (logErr) return res.status(500).json({ error: logErr.message });
 
   // Sync lead into BS Sangnex CRM leads table using existing schema columns
+  let crmSynced = false;
+  let crmError = null;
   if (seller?.client_id) {
-    await supabase.from('leads').insert({
+    const { error: leadErr } = await supabase.from('leads').insert({
       client_id: seller.client_id,
       buyer_name: caller_name,
       buyer_phone: caller_phone || '',
       product_name: finalSummary.slice(0, 120),
-      source: 'other',
+      source: 'voice_ai',
       reply_status: 'pending',
       buyer_lang: buyer_lang || 'hi',
       original_message: buyerText || finalSummary,
@@ -154,9 +156,21 @@ router.post('/api/voice/log-call', async (req, res) => {
       quote_sent: false,
       next_follow_up: next_follow_up || null
     });
+    if (leadErr) {
+      crmError = leadErr.message;
+      console.error('[voice/log-call] leads sync failed:', leadErr.message);
+    } else {
+      crmSynced = true;
+    }
   }
 
-  res.json({ ok: true, summary: finalSummary, quote_requested: quoteRequested });
+  res.json({
+    ok: true,
+    summary: finalSummary,
+    quote_requested: quoteRequested,
+    crm_synced: crmSynced,
+    ...(crmError ? { crm_error: crmError } : {})
+  });
 });
 
 // 4) Plivo India Inbound Answer URL (XML)
