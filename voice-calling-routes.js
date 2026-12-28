@@ -78,7 +78,7 @@ router.post('/api/voice/reply', async (req, res) => {
 
   const prompt = [
     seller?.system_prompt ||
-      `You are a polite B2B sales assistant for ${seller?.company_name || 'BS Sangnex'}.`,
+      `You are a polite B2B sales assistant for ${seller?.company_name || 'our company'}.`,
     'Rule: Reply strictly in 1 or 2 short natural sentences in the same language as the buyer (supports Hindi/Hinglish and all 11 Indian languages). Ask for product quantity, delivery city, or WhatsApp quotation if missing.',
     recentTurns ? `Recent call:\n${recentTurns}` : '',
     `Buyer: ${buyer_text}`,
@@ -169,16 +169,16 @@ router.post('/api/plivo/answer', async (req, res) => {
     .maybeSingle();
 
   const greeting = escapeXml(
-    seller?.greeting || 'Namaste! Welcome to BS Sangnex AI assistant.'
+    seller?.greeting || `Namaste! Welcome to ${seller?.company_name || 'our company'}.`
   );
   const k1 = escapeXml(seller?.ivr_key1 || 'Sales and Quotation');
   const k2 = escapeXml(seller?.ivr_key2 || 'Order Support');
-  const k0 = escapeXml(seller?.ivr_key0 || 'our team');
+  const k0 = escapeXml(seller?.ivr_key0 || seller?.company_name || 'our team');
   const sid = escapeXml(seller?.id || '');
 
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <GetDigits action="/api/plivo/ivr-action?seller=${sid}" method="POST" timeout="6" numDigits="1">
+  <GetDigits action="https://akd-saas-backend.onrender.com/api/plivo/ivr-action?seller=${sid}" method="POST" timeout="6" numDigits="1">
     <Speak language="${escapeXml(seller?.language || 'hi-IN')}">${greeting} Press 1 for ${k1}, press 2 for ${k2}, or press 0 to talk to ${k0}.</Speak>
   </GetDigits>
   <Speak language="hi-IN">Connecting you to our AI assistant.</Speak>
@@ -205,7 +205,7 @@ router.post('/api/plivo/ivr-action', async (req, res) => {
   }
 
   return res.type('text/xml').send(
-    `<?xml version="1.0" encoding="UTF-8"?><Response><Speak language="hi-IN">Thank you for calling ${escapeXml(seller?.company_name || 'BS Sangnex')}. We will send you the details on WhatsApp shortly.</Speak></Response>`
+    `<?xml version="1.0" encoding="UTF-8"?><Response><Speak language="hi-IN">Thank you for calling ${escapeXml(seller?.company_name || 'our team')}. We will send you the details on WhatsApp shortly.</Speak></Response>`
   );
 });
 
