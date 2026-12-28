@@ -1,6 +1,7 @@
-const express = require('express');
+import express from 'express';
+import { createClient } from '@supabase/supabase-js';
+
 const router = express.Router();
-const { createClient } = require('@supabase/supabase-js');
 
 const supabase = createClient(
   process.env.SUPABASE_URL,
@@ -19,13 +20,13 @@ function escapeXml(str) {
 }
 
 async function askGeminiShort(prompt) {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
 
   for (const model of GEMINI_MODELS) {
     try {
       const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -51,7 +52,7 @@ router.get('/api/voice/session', async (req, res) => {
 
   const { data, error } = await supabase
     .from('voice_sellers')
-    .select('id, company_name, language, greeting, system_prompt, plan')
+    .select('id, client_id, company_name, language, greeting, system_prompt, plan')
     .eq('id', sellerId)
     .single();
 
@@ -59,7 +60,7 @@ router.get('/api/voice/session', async (req, res) => {
   res.json(data);
 });
 
-// 2) Generate 1-2 sentence AI reply via Gemini (low cost, fast)
+// 2) Generate 1-2 sentence AI reply via Gemini (supports 11 Indian languages)
 router.post('/api/voice/reply', async (req, res) => {
   const { seller_id, buyer_text, history = [] } = req.body || {};
   if (!buyer_text) return res.status(400).json({ error: 'buyer_text required' });
@@ -68,17 +69,17 @@ router.post('/api/voice/reply', async (req, res) => {
     .from('voice_sellers')
     .select('company_name, system_prompt, language')
     .eq('id', seller_id)
-    .single();
+    .maybeSingle();
 
   const recentTurns = history
     .slice(-6)
-    .map(m => `${m.role === 'ai' ? 'Agent' : 'Buyer'}: ${m.text}`)
+    .map((m) => `${m.role === 'ai' ? 'Agent' : 'Buyer'}: ${m.text}`)
     .join('\n');
 
   const prompt = [
     seller?.system_prompt ||
       `You are a polite B2B sales assistant for ${seller?.company_name || 'BS Sangnex'}.`,
-    'Rule: Reply strictly in 1 or 2 short natural sentences in the same language as buyer (supports Hindi/Hinglish and 11 Indian languages). Ask for product quantity, delivery city, or WhatsApp quotation if missing.',
+    'Rule: Reply strictly in 1 or 2 short natural sentences in the same language as the buyer (supports Hindi/Hinglish and all 11 Indian languages). Ask for product quantity, delivery city, or WhatsApp quotation if missing.',
     recentTurns ? `Recent call:\n${recentTurns}` : '',
     `Buyer: ${buyer_text}`,
     'Agent:'
@@ -90,7 +91,7 @@ router.post('/api/voice/reply', async (req, res) => {
   });
 });
 
-// 3) Save call transcript, AI summary & auto-sync to public.leads
+// 3) Save call transcript, AI summary & sync to public.leads (exact column names)
 router.post('/api/voice/log-call', async (req, res) => {
   const {
     seller_id,
@@ -99,12 +100,19 @@ router.post('/api/voice/log-call', async (req, res) => {
     channel = 'web_ai',
     duration_sec = 0,
     transcript = [],
+    buyer_lang = 'hi',
     next_follow_up = null
   } = req.body || {};
 
+  const { data: seller } = await supabase
+    .from('voice_sellers')
+    .select('client_id, company_name')
+    .eq('id', seller_id)
+    .maybeSingle();
+
   const buyerText = transcript
-    .filter(m => m.role === 'buyer')
-    .map(m => m.text)
+    .filter((m) => m.role === 'buyer')
+    .map((m) => m.text)
     .join(' ');
 
   const quoteRequested = /price|rate|quote|quotation|pdf|pcs|piece|kitna/i.test(buyerText);
@@ -131,15 +139,22 @@ router.post('/api/voice/log-call', async (req, res) => {
 
   if (logErr) return res.status(500).json({ error: logErr.message });
 
-  // Sync lead into BS Sangnex CRM leads table
-  await supabase.from('leads').insert({
-    name: caller_name,
-    phone: caller_phone || '',
-    source: 'other',
-    notes: `[${channel.toUpperCase()} Call · ${duration_sec}s] ${finalSummary}`,
-    quote_sent: false,
-    next_follow_up: next_follow_up || null
-  });
+  // Sync lead into BS Sangnex CRM leads table using existing schema columns
+  if (seller?.client_id) {
+    await supabase.from('leads').insert({
+      client_id: seller.client_id,
+      buyer_name: caller_name,
+      buyer_phone: caller_phone || '',
+      product_name: finalSummary.slice(0, 120),
+      source: 'other',
+      reply_status: 'pending',
+      buyer_lang: buyer_lang || 'hi',
+      original_message: buyerText || finalSummary,
+      translated_message: `[${channel.toUpperCase()} Call · ${duration_sec}s] ${finalSummary}`,
+      quote_sent: false,
+      next_follow_up: next_follow_up || null
+    });
+  }
 
   res.json({ ok: true, summary: finalSummary, quote_requested: quoteRequested });
 });
@@ -194,4 +209,4 @@ router.post('/api/plivo/ivr-action', async (req, res) => {
   );
 });
 
-module.exports = router;
+export default router;
