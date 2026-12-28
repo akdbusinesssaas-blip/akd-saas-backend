@@ -6,19 +6,19 @@ import cron from 'node-cron';
 import Razorpay from 'razorpay';
 import PDFDocument from 'pdfkit';
 import { createClient } from '@supabase/supabase-js';
+import voiceCallingRoutes from './voice-calling-routes.js';
+
 const app = express();
 app.use(cors());
 app.use(
-express.json({
-  app.use(express.urlencoded({ extended: true }));
-const voiceCallingRoutes = require('./voice-calling-routes');
-app.use(voiceCallingRoutes);
-
-verify: (req, _res, buf) => {
-req.rawBody = buf;
-}
-})
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    }
+  })
 );
+app.use(express.urlencoded({ extended: true }));
+app.use(voiceCallingRoutes);
 const supabase = createClient(
 process.env.SUPABASE_URL,
 process.env.SUPABASE_SERVICE_ROLE_KEY
