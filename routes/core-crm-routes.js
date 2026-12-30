@@ -7,6 +7,37 @@ import express from 'express';
 
 const PRO_MAX_SEATS = 5;
 
+const ALL_PRO_FEATURES = [
+  'crm_inbox',
+  'quotes_invoices',
+  'team_seats',
+  'followups',
+  'csv_import_export',
+  'voice_ai',
+  'live_translator',
+];
+
+function computeEffectiveFeatures(planTier, rawFlags) {
+  const isPro = String(planTier || 'trial').toLowerCase() === 'pro';
+  const flags = rawFlags && typeof rawFlags === 'object' ? rawFlags : {};
+  const effective = {};
+  for (const key of ALL_PRO_FEATURES) {
+    if (typeof flags[key] === 'boolean') {
+      effective[key] = flags[key];
+    } else {
+      effective[key] = isPro;
+    }
+  }
+  const hasAnyCrmTab =
+    effective.crm_inbox ||
+    effective.quotes_invoices ||
+    effective.team_seats ||
+    effective.followups ||
+    effective.csv_import_export;
+
+  return { effective, raw: flags, hasAnyCrmTab };
+}
+
 function escapeCsvCell(value) {
   const str = String(value ?? '');
   if (str.includes('"') || str.includes(',') || str.includes('\n')) {
@@ -43,12 +74,88 @@ async function generateSequentialDocNumber(supabase, clientId, docType) {
 export default function createCoreCrmRoutes(supabase) {
   const router = express.Router();
 
-  // Helper: read clientId from header, query, or body
   const getClientId = (req) =>
     req.headers['x-client-id'] || req.query.client_id || req.body?.client_id || null;
 
   // -------------------------------------------------------
-  // 1. FULL WHATSAPP / CRM CHAT INBOX
+  // 0. PER-CLIENT FEATURE FLAGS (Default Basic/Trial OFF, Pro ON, Admin Override)
+  // -------------------------------------------------------
+  router.get('/access', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      if (!clientId) return res.status(400).json({ ok: false, error: 'Missing client_id' });
+
+      const { data: client, error } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('id', clientId)
+        .single();
+
+      if (error || !client) {
+        return res.status(404).json({ ok: false, error: 'Client not found' });
+      }
+
+      const planTier = String(client.plan_tier || 'trial').toLowerCase();
+      const { effective, raw, hasAnyCrmTab } = computeEffectiveFeatures(
+        planTier,
+        client.feature_flags
+      );
+
+      return res.json({
+        ok: true,
+        plan_tier: planTier,
+        allowed: hasAnyCrmTab,
+        features: effective,
+        raw_flags: raw,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.patch('/admin/client-access', async (req, res) => {
+    try {
+      const { client_id, feature_flags } = req.body || {};
+      if (!client_id || !feature_flags || typeof feature_flags !== 'object') {
+        return res.status(400).json({
+          ok: false,
+          error: 'Provide client_id and feature_flags object',
+        });
+      }
+
+      const cleanFlags = {};
+      for (const key of ALL_PRO_FEATURES) {
+        if (typeof feature_flags[key] === 'boolean') {
+          cleanFlags[key] = feature_flags[key];
+        }
+      }
+
+      const { data, error } = await supabase
+        .from('clients')
+        .update({ feature_flags: cleanFlags })
+        .eq('id', client_id)
+        .select('id,company_name,plan_tier,feature_flags')
+        .single();
+
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+
+      const { effective, hasAnyCrmTab } = computeEffectiveFeatures(
+        data.plan_tier,
+        data.feature_flags
+      );
+      return res.json({
+        ok: true,
+        client: data,
+        allowed: hasAnyCrmTab,
+        features: effective,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // 1. FULL WHATSAPP / CRM CHAT INBOX (merges messages + message_logs)
   // -------------------------------------------------------
   router.get('/messages/:leadId', async (req, res) => {
     try {
@@ -58,15 +165,59 @@ export default function createCoreCrmRoutes(supabase) {
         return res.status(400).json({ ok: false, error: 'Missing client_id or leadId' });
       }
 
-      const { data, error } = await supabase
-        .from('messages')
-        .select('*')
-        .eq('client_id', clientId)
-        .eq('lead_id', leadId)
-        .order('created_at', { ascending: true });
+      const [crmRes, logRes] = await Promise.all([
+        supabase
+          .from('messages')
+          .select('*')
+          .eq('client_id', clientId)
+          .eq('lead_id', leadId)
+          .order('created_at', { ascending: true }),
+        supabase
+          .from('message_logs')
+          .select('*')
+          .eq('client_id', clientId)
+          .eq('lead_id', leadId)
+          .order('created_at', { ascending: true }),
+      ]);
 
-      if (error) return res.status(500).json({ ok: false, error: error.message });
-      return res.json({ ok: true, messages: data || [] });
+      if (crmRes.error) return res.status(500).json({ ok: false, error: crmRes.error.message });
+
+      const crmRows = (crmRes.data || []).map((m) => ({
+        ...m,
+        source_table: 'messages',
+      }));
+
+      const logRows = (logRes.data || []).map((l) => ({
+        id: `log-${l.id}`,
+        client_id: l.client_id,
+        lead_id: l.lead_id,
+        direction: l.direction || 'inbound',
+        channel: 'whatsapp',
+        body: l.original_text || l.translated_text || '',
+        translated_body:
+          l.original_text && l.translated_text && l.translated_text !== l.original_text
+            ? l.translated_text
+            : null,
+        language_code: l.buyer_lang || null,
+        status: l.direction === 'outbound' ? 'sent' : 'delivered',
+        created_at: l.created_at,
+        source_table: 'message_logs',
+      }));
+
+      const merged = [...crmRows];
+      for (const lr of logRows) {
+        const lrTime = new Date(lr.created_at).getTime();
+        const isDup = crmRows.some(
+          (cr) =>
+            cr.direction === lr.direction &&
+            String(cr.body || '').trim() === String(lr.body || '').trim() &&
+            Math.abs(new Date(cr.created_at).getTime() - lrTime) < 15000
+        );
+        if (!isDup) merged.push(lr);
+      }
+
+      merged.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+      return res.json({ ok: true, messages: merged });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -110,7 +261,6 @@ export default function createCoreCrmRoutes(supabase) {
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
-      // Keep lead's last_message_at fresh
       await supabase
         .from('leads')
         .update({ last_message_at: new Date().toISOString() })
@@ -489,7 +639,7 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 5. BULK CSV IMPORT & EXPORT
+  // 5. BULK CSV IMPORT & EXPORT (matches real leads schema)
   // -------------------------------------------------------
   router.post('/leads/import-csv', async (req, res) => {
     try {
@@ -499,7 +649,6 @@ export default function createCoreCrmRoutes(supabase) {
         return res.status(400).json({ ok: false, error: 'Missing client_id or rows array' });
       }
 
-      // Fetch existing phones to skip duplicates cleanly
       const { data: existing } = await supabase
         .from('leads')
         .select('buyer_phone')
@@ -520,13 +669,19 @@ export default function createCoreCrmRoutes(supabase) {
         }
         if (phone) seenPhones.add(phone);
 
+        const city = row.city || row.buyer_city || '';
+        const notes = row.notes || row.message || '';
+        const origMsg = [city ? `City: ${city}` : '', notes].filter(Boolean).join(' | ');
+
         toInsert.push({
           client_id: clientId,
           buyer_name: row.name || row.buyer_name || 'Unknown Buyer',
-          buyer_phone: phone || null,
-          buyer_city: row.city || row.buyer_city || null,
-          product: row.product || row.requirement || 'General Enquiry',
+          buyer_phone: phone || '',
+          buyer_email: row.email || row.buyer_email || '',
+          product_name: row.product_name || row.product || row.requirement || 'General Enquiry',
           source: row.source || 'other',
+          original_message: origMsg || '',
+          reply_status: 'pending',
           quote_sent: false,
         });
       }
@@ -555,7 +710,7 @@ export default function createCoreCrmRoutes(supabase) {
 
       const { data, error } = await supabase
         .from('leads')
-        .select('buyer_name,buyer_phone,buyer_city,product,source,quote_sent,next_follow_up,created_at')
+        .select('buyer_name,buyer_phone,buyer_email,product_name,source,reply_status,quote_sent,next_follow_up,original_message,created_at')
         .eq('client_id', clientId)
         .order('created_at', { ascending: false })
         .limit(5000);
@@ -565,11 +720,13 @@ export default function createCoreCrmRoutes(supabase) {
       const headers = [
         'Name',
         'Phone',
-        'City',
+        'Email',
         'Product',
         'Source',
+        'Reply Status',
         'Quote Sent',
         'Next Follow-Up',
+        'Message',
         'Created At',
       ];
       const lines = [headers.join(',')];
@@ -578,11 +735,13 @@ export default function createCoreCrmRoutes(supabase) {
           [
             r.buyer_name,
             r.buyer_phone,
-            r.buyer_city,
-            r.product,
-            r.source,
+            r.buyer_email || '',
+            r.product_name || '',
+            r.source || '',
+            r.reply_status || '',
             r.quote_sent ? 'Yes' : 'No',
             r.next_follow_up || '',
+            r.original_message || '',
             r.created_at || '',
           ]
             .map(escapeCsvCell)
