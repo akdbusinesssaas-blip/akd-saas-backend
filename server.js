@@ -7,6 +7,7 @@ import Razorpay from 'razorpay';
 import PDFDocument from 'pdfkit';
 import { createClient } from '@supabase/supabase-js';
 import voiceCallingRoutes from './voice-calling-routes.js';
+import createCoreCrmRoutes from './routes/core-crm-routes.js';
 
 const app = express();
 app.use(cors());
@@ -23,6 +24,7 @@ const supabase = createClient(
 process.env.SUPABASE_URL,
 process.env.SUPABASE_SERVICE_ROLE_KEY
 );
+app.use('/api/crm', createCoreCrmRoutes(supabase));
 const LANG_NAMES = {
 hi: 'Hindi',
 hinglish: 'Hinglish (Hindi in Roman English)',
