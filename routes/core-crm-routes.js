@@ -1,6 +1,6 @@
 // routes/core-crm-routes.js (ES Module)
 // Mount in server.js:
-//   import createCoreCrmRoutes from './routes/core-crm-routes.js';
+//   import createCoreCrmRoutes, { logWebhookEvent } from './routes/core-crm-routes.js';
 //   app.use('/api/crm', createCoreCrmRoutes(supabase));
 
 import express from 'express';
@@ -16,6 +16,47 @@ const ALL_PRO_FEATURES = [
   'voice_ai',
   'live_translator',
 ];
+
+function maskTokenHint(t) {
+  const s = String(t || '').trim();
+  if (!s) return null;
+  return s.length <= 6 ? '****' : `****${s.slice(-4)}`;
+}
+
+// Reusable helper: call this inside your BS SANGNEX & IndiaMART webhook handlers
+// Example:
+//   await logWebhookEvent(supabase, {
+//     client_id: client?.id || null,
+//     provider: 'bs_sangnex', // or 'indiamart'
+//     status: 'failed',       // 'failed' | 'success' | 'skipped'
+//     error_message: 'Invalid webhook token',
+//     http_status: 401,
+//     token: incomingToken,
+//     payload: req.body,
+//   });
+export async function logWebhookEvent(supabase, entry = {}) {
+  try {
+    let preview = '';
+    if (entry.payload !== undefined && entry.payload !== null) {
+      preview =
+        typeof entry.payload === 'string'
+          ? entry.payload
+          : JSON.stringify(entry.payload);
+      preview = preview.slice(0, 400);
+    }
+    await supabase.from('webhook_logs').insert({
+      client_id: entry.client_id || null,
+      provider: String(entry.provider || 'other').toLowerCase(),
+      status: String(entry.status || 'failed').toLowerCase(),
+      error_message: entry.error_message ? String(entry.error_message).slice(0, 300) : null,
+      http_status: typeof entry.http_status === 'number' ? entry.http_status : null,
+      token_hint: entry.token_hint || maskTokenHint(entry.token),
+      payload_preview: preview || null,
+    });
+  } catch {
+    // Never break the webhook response if webhook_logs table isn't created yet
+  }
+}
 
 function computeEffectiveFeatures(planTier, rawFlags) {
   const isPro = String(planTier || 'trial').toLowerCase() === 'pro';
@@ -78,7 +119,7 @@ export default function createCoreCrmRoutes(supabase) {
     req.headers['x-client-id'] || req.query.client_id || req.body?.client_id || null;
 
   // -------------------------------------------------------
-  // 0. PER-CLIENT FEATURE FLAGS (Default Basic/Trial OFF, Pro ON, Admin Override)
+  // 0. PER-CLIENT FEATURE FLAGS
   // -------------------------------------------------------
   router.get('/access', async (req, res) => {
     try {
@@ -155,7 +196,162 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 1. FULL WHATSAPP / CRM CHAT INBOX (merges messages + message_logs)
+  // 0B. ADMIN SELLER FULL EDIT / SAVE / DELETE
+  // -------------------------------------------------------
+  router.patch('/admin/clients/:id', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const body = req.body || {};
+      if (!id) return res.status(400).json({ ok: false, error: 'Missing client id' });
+
+      const { data: existing, error: exErr } = await supabase
+        .from('clients')
+        .select('*')
+        .eq('id', id)
+        .single();
+
+      if (exErr || !existing) {
+        return res.status(404).json({ ok: false, error: 'Seller not found' });
+      }
+
+      const updates = {};
+      if (body.company_name !== undefined) updates.company_name = String(body.company_name || '').trim();
+      if (['trial', 'basic', 'pro'].includes(String(body.plan_tier || '').toLowerCase())) {
+        updates.plan_tier = String(body.plan_tier).toLowerCase();
+      }
+      if (typeof body.is_suspended === 'boolean') updates.is_suspended = body.is_suspended;
+      if (typeof body.is_active === 'boolean') updates.is_active = body.is_active;
+      if (body.plivo_number !== undefined) updates.plivo_number = String(body.plivo_number || '').trim() || null;
+      if (body.voice_minutes_limit !== undefined && !Number.isNaN(Number(body.voice_minutes_limit))) {
+        updates.voice_minutes_limit = Number(body.voice_minutes_limit);
+      }
+      if (body.admin_notes !== undefined) updates.admin_notes = String(body.admin_notes || '');
+      if (body.trial_extended_until !== undefined) {
+        updates.trial_extended_until = body.trial_extended_until || null;
+      }
+
+      if (body.email !== undefined || body.phone !== undefined) {
+        const currentSd =
+          existing.supplier_details && typeof existing.supplier_details === 'object'
+            ? { ...existing.supplier_details }
+            : {};
+        if (body.email !== undefined) currentSd.email = String(body.email || '').trim().toLowerCase();
+        if (body.phone !== undefined) currentSd.phone = String(body.phone || '').trim();
+        updates.supplier_details = currentSd;
+      }
+
+      if (body.feature_flags && typeof body.feature_flags === 'object') {
+        const cleanFlags = {};
+        for (const key of ALL_PRO_FEATURES) {
+          if (typeof body.feature_flags[key] === 'boolean') {
+            cleanFlags[key] = body.feature_flags[key];
+          }
+        }
+        updates.feature_flags = cleanFlags;
+      }
+
+      const { data: updated, error: updErr } = await supabase
+        .from('clients')
+        .update(updates)
+        .eq('id', id)
+        .select('*')
+        .single();
+
+      if (updErr) return res.status(500).json({ ok: false, error: updErr.message });
+      return res.json({ ok: true, client: updated, message: 'Seller details updated & saved.' });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.delete('/admin/clients/:id', async (req, res) => {
+    try {
+      const { id } = req.params;
+      const mode = String(req.query.mode || 'hard').toLowerCase();
+      if (!id) return res.status(400).json({ ok: false, error: 'Missing client id' });
+
+      if (mode === 'soft') {
+        const { error: softErr } = await supabase
+          .from('clients')
+          .update({ is_active: false, is_suspended: true })
+          .eq('id', id);
+        if (softErr) return res.status(500).json({ ok: false, error: softErr.message });
+        return res.json({ ok: true, mode: 'soft', message: 'Seller archived & suspended safely.' });
+      }
+
+      const { error: delErr } = await supabase.from('clients').delete().eq('id', id);
+      if (delErr) {
+        return res.status(409).json({
+          ok: false,
+          error: `Could not permanently delete (linked records may exist): ${delErr.message}`,
+        });
+      }
+      return res.json({ ok: true, mode: 'hard', message: 'Seller permanently deleted.' });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // 0C. WEBHOOK LOGS API (BS SANGNEX & INDIAMART)
+  // -------------------------------------------------------
+  router.get('/admin/webhook-logs', async (req, res) => {
+    try {
+      const provider = String(req.query.provider || 'all').toLowerCase();
+      const status = String(req.query.status || 'all').toLowerCase();
+      const clientId = String(req.query.client_id || '').trim();
+      const limit = Math.min(200, Math.max(10, Number(req.query.limit || 60)));
+
+      let query = supabase
+        .from('webhook_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+
+      if (provider !== 'all') query = query.eq('provider', provider);
+      if (status !== 'all') query = query.eq('status', status);
+      if (clientId) query = query.eq('client_id', clientId);
+
+      const { data, error } = await query;
+      if (error) {
+        const missingTable =
+          String(error.message || '').toLowerCase().includes('webhook_logs') &&
+          String(error.message || '').toLowerCase().includes('does not exist');
+        return res.json({
+          ok: false,
+          table_missing: missingTable,
+          error: missingTable
+            ? 'Run sql/webhook_logs.sql once in Supabase SQL Editor to enable webhook error logs.'
+            : error.message,
+          logs: [],
+        });
+      }
+
+      return res.json({ ok: true, table_missing: false, logs: data || [] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message, logs: [] });
+    }
+  });
+
+  router.delete('/admin/webhook-logs', async (req, res) => {
+    try {
+      const provider = String(req.query.provider || 'all').toLowerCase();
+      let query = supabase.from('webhook_logs').delete();
+      if (provider !== 'all') {
+        query = query.eq('provider', provider);
+      } else {
+        query = query.not('id', 'is', null);
+      }
+      const { error } = await query;
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, message: 'Webhook logs cleared.' });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // 1. FULL WHATSAPP / CRM CHAT INBOX
   // -------------------------------------------------------
   router.get('/messages/:leadId', async (req, res) => {
     try {
@@ -426,7 +622,7 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 3. PRO PLAN TEAM MANAGEMENT (5 SEATS)
+  // 3. PRO PLAN TEAM MANAGEMENT
   // -------------------------------------------------------
   router.get('/team', async (req, res) => {
     try {
@@ -639,7 +835,7 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 5. BULK CSV IMPORT & EXPORT (matches real leads schema)
+  // 5. BULK CSV IMPORT & EXPORT
   // -------------------------------------------------------
   router.post('/leads/import-csv', async (req, res) => {
     try {
@@ -758,14 +954,14 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 6. ADMIN ONE-STOP LEAD SYNC DIAGNOSTICS & ACTIONS
+  // 6. ADMIN ONE-STOP LEAD SYNC DIAGNOSTICS + RECENT WEBHOOK ERRORS
   // -------------------------------------------------------
   router.get('/admin/sync-status', async (req, res) => {
     try {
-      const [clientsRes, intsRes, leadsRes] = await Promise.all([
+      const [clientsRes, intsRes, leadsRes, logsRes] = await Promise.all([
         supabase
           .from('clients')
-          .select('id,company_name,email,plan_tier,is_active,is_suspended')
+          .select('id,company_name,plan_tier,is_active,is_suspended,supplier_details')
           .order('created_at', { ascending: false }),
         supabase
           .from('integrations')
@@ -775,6 +971,12 @@ export default function createCoreCrmRoutes(supabase) {
           .select('client_id,source,created_at')
           .order('created_at', { ascending: false })
           .limit(2000),
+        supabase
+          .from('webhook_logs')
+          .select('client_id,provider,status,error_message,http_status,token_hint,created_at')
+          .in('provider', ['bs_sangnex', 'indiamart'])
+          .order('created_at', { ascending: false })
+          .limit(200),
       ]);
 
       if (clientsRes.error) return res.status(500).json({ ok: false, error: clientsRes.error.message });
@@ -793,13 +995,19 @@ export default function createCoreCrmRoutes(supabase) {
         leadStats[l.client_id].total += 1;
       }
 
-      const maskToken = (t) => {
-        const s = String(t || '').trim();
-        if (!s) return null;
-        return s.length <= 6 ? '****' : `****${s.slice(-4)}`;
-      };
+      const logsByClient = {};
+      if (!logsRes.error && Array.isArray(logsRes.data)) {
+        for (const lg of logsRes.data) {
+          if (!lg.client_id) continue;
+          if (!logsByClient[lg.client_id]) logsByClient[lg.client_id] = [];
+          if (logsByClient[lg.client_id].length < 3) {
+            logsByClient[lg.client_id].push(lg);
+          }
+        }
+      }
 
       const sellers = (clientsRes.data || []).map((c) => {
+        const sd = c.supplier_details && typeof c.supplier_details === 'object' ? c.supplier_details : {};
         const m = intsByClient[c.id] || {};
         const ti = m.tradeindia;
         const tiCreds = ti?.credentials || {};
@@ -815,15 +1023,16 @@ export default function createCoreCrmRoutes(supabase) {
         return {
           client_id: c.id,
           company_name: c.company_name || 'Unnamed Seller',
-          email: c.email || '',
+          email: sd.email || '',
           plan_tier: c.plan_tier || 'trial',
           is_active: c.is_active !== false,
           is_suspended: Boolean(c.is_suspended),
           leads: leadStats[c.id] || { total: 0, last_source: null, last_at: null },
+          recent_webhook_logs: logsByClient[c.id] || [],
           bs_sangnex: {
             enabled: Boolean(bs?.is_enabled),
             has_token: Boolean(bs?.webhook_token),
-            token_hint: maskToken(bs?.webhook_token),
+            token_hint: maskTokenHint(bs?.webhook_token),
             webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
           },
           tradeindia: {
@@ -834,7 +1043,8 @@ export default function createCoreCrmRoutes(supabase) {
           indiamart: {
             enabled: Boolean(im?.is_enabled),
             has_token: Boolean(im?.webhook_token),
-            token_hint: maskToken(im?.webhook_token),
+            token_hint: maskTokenHint(im?.webhook_token),
+            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
           },
           whatsapp: {
             enabled: Boolean(wa?.is_enabled),
@@ -844,7 +1054,12 @@ export default function createCoreCrmRoutes(supabase) {
         };
       });
 
-      return res.json({ ok: true, sellers, checked_at: new Date().toISOString() });
+      return res.json({
+        ok: true,
+        sellers,
+        webhook_logs_ready: !logsRes.error,
+        checked_at: new Date().toISOString(),
+      });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -853,29 +1068,60 @@ export default function createCoreCrmRoutes(supabase) {
   router.post('/admin/test-webhook/:clientId', async (req, res) => {
     try {
       const { clientId } = req.params;
-      const { data: bs } = await supabase
+      const provider = String(req.query.provider || 'bs_sangnex').toLowerCase();
+      const { data: row } = await supabase
         .from('integrations')
         .select('client_id,is_enabled,webhook_token')
         .eq('client_id', clientId)
-        .eq('provider', 'bs_sangnex')
+        .eq('provider', provider)
         .single();
 
-      if (!bs) {
-        return res.json({ ok: false, error: 'BS SANGNEX integration row not found for this seller.' });
+      const label = provider === 'indiamart' ? 'IndiaMART' : 'BS SANGNEX';
+      const webhookUrl =
+        provider === 'indiamart'
+          ? 'https://akd-saas-backend.onrender.com/api/webhook/indiamart'
+          : 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex';
+
+      if (!row) {
+        await logWebhookEvent(supabase, {
+          client_id: clientId,
+          provider,
+          status: 'failed',
+          error_message: `${label} integration row not found (admin test)`,
+          http_status: 404,
+        });
+        return res.json({ ok: false, error: `${label} integration row not found for this seller.` });
       }
-      if (!bs.webhook_token) {
-        return res.json({ ok: false, error: 'Webhook token is empty. Generate/Save token in Seller Settings.' });
+      if (!row.webhook_token) {
+        await logWebhookEvent(supabase, {
+          client_id: clientId,
+          provider,
+          status: 'failed',
+          error_message: `${label} webhook token is empty (admin test)`,
+          http_status: 400,
+        });
+        return res.json({ ok: false, error: `${label} webhook token is empty. Generate/Save token in Seller Settings.` });
       }
 
-      const webhookUrl = `https://akd-saas-backend.onrender.com/api/webhook/bssangnex`;
+      await logWebhookEvent(supabase, {
+        client_id: clientId,
+        provider,
+        status: row.is_enabled ? 'success' : 'skipped',
+        error_message: row.is_enabled
+          ? `Admin test check OK (${label} enabled & token present)`
+          : `${label} token exists, but toggle is OFF`,
+        http_status: 200,
+        token: row.webhook_token,
+      });
+
       return res.json({
         ok: true,
-        enabled: Boolean(bs.is_enabled),
-        token_hint: `****${String(bs.webhook_token).slice(-4)}`,
+        enabled: Boolean(row.is_enabled),
+        token_hint: maskTokenHint(row.webhook_token),
         webhook_url: webhookUrl,
-        message: bs.is_enabled
-          ? 'Webhook ready! Match this token inside seller.bssangnex.com CRM Sync settings.'
-          : 'Token exists, but BS SANGNEX toggle is currently OFF.',
+        message: row.is_enabled
+          ? `${label} webhook ready! Match this token in the source portal settings.`
+          : `Token exists, but ${label} toggle is currently OFF.`,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -992,7 +1238,7 @@ export default function createCoreCrmRoutes(supabase) {
   });
 
   // -------------------------------------------------------
-  // 7. ADMIN UNMODERATED TAB (UNREGISTERED SIGNUPS & ENQUIRIES -> MAKE LIVE)
+  // 7. ADMIN UNMODERATED TAB
   // -------------------------------------------------------
   router.get('/admin/unmoderated', async (req, res) => {
     try {
@@ -1009,7 +1255,7 @@ export default function createCoreCrmRoutes(supabase) {
           .limit(100),
         supabase
           .from('clients')
-          .select('id,company_name,email,plan_tier')
+          .select('id,company_name,plan_tier,supplier_details')
           .order('company_name', { ascending: true }),
       ]);
 
@@ -1023,13 +1269,19 @@ export default function createCoreCrmRoutes(supabase) {
           company_name: s.company_name || '',
           email: s.email || '',
           phone: s.phone || '',
+          email_verified: Boolean(s.email_verified),
           status: s.status || 'started',
           created_at: s.updated_at || s.created_at,
           notes: s.admin_notes || '',
         }));
 
       const enquiries = (leadsRes.data || [])
-        .filter((l) => !l.client_id || String(l.reply_status || '').toLowerCase() === 'pending')
+        .filter(
+          (l) =>
+            !l.client_id ||
+            String(l.reply_status || '').toLowerCase() === 'pending' ||
+            !String(l.buyer_email || '').trim()
+        )
         .map((l) => ({
           id: l.id,
           item_type: 'enquiry',
@@ -1038,6 +1290,7 @@ export default function createCoreCrmRoutes(supabase) {
           buyer_name: l.buyer_name || '',
           phone: l.buyer_phone || '',
           email: l.buyer_email || '',
+          email_verified: Boolean(l.email_verified || (l.buyer_email && String(l.buyer_email).includes('@'))),
           product_name: l.product_name || '',
           message: l.original_message || '',
           source: l.source || 'other',
@@ -1045,12 +1298,22 @@ export default function createCoreCrmRoutes(supabase) {
           created_at: l.created_at,
         }));
 
+      const clients = (clientsRes.data || []).map((c) => {
+        const sd = c.supplier_details && typeof c.supplier_details === 'object' ? c.supplier_details : {};
+        return {
+          id: c.id,
+          company_name: c.company_name || 'Unnamed Seller',
+          email: sd.email || '',
+          plan_tier: c.plan_tier || 'trial',
+        };
+      });
+
       return res.json({
         ok: true,
         items: [...signups, ...enquiries],
         signups_count: signups.length,
         enquiries_count: enquiries.length,
-        clients: clientsRes.data || [],
+        clients,
       });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
@@ -1075,26 +1338,38 @@ export default function createCoreCrmRoutes(supabase) {
           return res.status(400).json({ ok: false, error: 'Company Name and Email are required.' });
         }
 
-        // Check if client already exists with this email
-        const { data: existing } = await supabase
+        const { data: allClients } = await supabase
           .from('clients')
-          .select('id,company_name,email,plan_tier')
-          .eq('email', email)
-          .limit(1);
+          .select('id,company_name,plan_tier,supplier_details');
+
+        const existingClient = (allClients || []).find((c) => {
+          const sd = c.supplier_details && typeof c.supplier_details === 'object' ? c.supplier_details : {};
+          return (
+            String(sd.email || '').trim().toLowerCase() === email ||
+            String(c.company_name || '').trim().toLowerCase() === companyName.toLowerCase()
+          );
+        });
 
         let liveClient;
-        if (existing && existing[0]) {
+        if (existingClient) {
+          const prevSd =
+            existingClient.supplier_details && typeof existingClient.supplier_details === 'object'
+              ? { ...existingClient.supplier_details }
+              : {};
+          prevSd.email = email;
+          if (phone) prevSd.phone = phone;
+
           const { data: upd, error: uErr } = await supabase
             .from('clients')
             .update({
               company_name: companyName,
-              phone: phone || undefined,
               plan_tier: planTier,
               is_active: true,
               is_suspended: false,
+              supplier_details: prevSd,
             })
-            .eq('id', existing[0].id)
-            .select('id,company_name,email,plan_tier')
+            .eq('id', existingClient.id)
+            .select('id,company_name,plan_tier')
             .single();
           if (uErr) return res.status(500).json({ ok: false, error: uErr.message });
           liveClient = upd;
@@ -1104,14 +1379,13 @@ export default function createCoreCrmRoutes(supabase) {
             .from('clients')
             .insert({
               company_name: companyName,
-              email,
-              phone: phone || null,
               plan_tier: planTier,
               is_active: true,
               is_suspended: false,
               trial_ends_at: trialEnds,
+              supplier_details: { email, phone: phone || '' },
             })
-            .select('id,company_name,email,plan_tier')
+            .select('id,company_name,plan_tier')
             .single();
           if (iErr) return res.status(500).json({ ok: false, error: iErr.message });
           liveClient = ins;
