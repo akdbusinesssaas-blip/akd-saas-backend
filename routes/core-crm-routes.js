@@ -991,5 +991,184 @@ export default function createCoreCrmRoutes(supabase) {
     }
   });
 
+  // -------------------------------------------------------
+  // 7. ADMIN UNMODERATED TAB (UNREGISTERED SIGNUPS & ENQUIRIES -> MAKE LIVE)
+  // -------------------------------------------------------
+  router.get('/admin/unmoderated', async (req, res) => {
+    try {
+      const [signupsRes, leadsRes, clientsRes] = await Promise.all([
+        supabase
+          .from('signup_leads')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100),
+        supabase
+          .from('leads')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100),
+        supabase
+          .from('clients')
+          .select('id,company_name,email,plan_tier')
+          .order('company_name', { ascending: true }),
+      ]);
+
+      const signups = (signupsRes.data || [])
+        .filter((s) => !['converted', 'live', 'archived', 'rejected'].includes(String(s.status || '').toLowerCase()))
+        .map((s) => ({
+          id: s.id,
+          item_type: 'signup',
+          name: s.company_name || s.full_name || s.email || 'Unregistered Signup',
+          full_name: s.full_name || '',
+          company_name: s.company_name || '',
+          email: s.email || '',
+          phone: s.phone || '',
+          status: s.status || 'started',
+          created_at: s.updated_at || s.created_at,
+          notes: s.admin_notes || '',
+        }));
+
+      const enquiries = (leadsRes.data || [])
+        .filter((l) => !l.client_id || String(l.reply_status || '').toLowerCase() === 'pending')
+        .map((l) => ({
+          id: l.id,
+          item_type: 'enquiry',
+          client_id: l.client_id || '',
+          name: l.buyer_name || l.buyer_phone || 'Unassigned Enquiry',
+          buyer_name: l.buyer_name || '',
+          phone: l.buyer_phone || '',
+          email: l.buyer_email || '',
+          product_name: l.product_name || '',
+          message: l.original_message || '',
+          source: l.source || 'other',
+          status: l.client_id ? (l.reply_status || 'pending') : 'unregistered',
+          created_at: l.created_at,
+        }));
+
+      return res.json({
+        ok: true,
+        items: [...signups, ...enquiries],
+        signups_count: signups.length,
+        enquiries_count: enquiries.length,
+        clients: clientsRes.data || [],
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/admin/unmoderated/activate', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const { item_type, id } = body;
+      if (!item_type || !id) {
+        return res.status(400).json({ ok: false, error: 'Missing item_type or id' });
+      }
+
+      if (item_type === 'signup') {
+        const companyName = String(body.company_name || body.full_name || '').trim();
+        const email = String(body.email || '').trim().toLowerCase();
+        const phone = String(body.phone || '').trim();
+        const planTier = ['trial', 'basic', 'pro'].includes(body.plan_tier) ? body.plan_tier : 'trial';
+
+        if (!companyName || !email) {
+          return res.status(400).json({ ok: false, error: 'Company Name and Email are required.' });
+        }
+
+        // Check if client already exists with this email
+        const { data: existing } = await supabase
+          .from('clients')
+          .select('id,company_name,email,plan_tier')
+          .eq('email', email)
+          .limit(1);
+
+        let liveClient;
+        if (existing && existing[0]) {
+          const { data: upd, error: uErr } = await supabase
+            .from('clients')
+            .update({
+              company_name: companyName,
+              phone: phone || undefined,
+              plan_tier: planTier,
+              is_active: true,
+              is_suspended: false,
+            })
+            .eq('id', existing[0].id)
+            .select('id,company_name,email,plan_tier')
+            .single();
+          if (uErr) return res.status(500).json({ ok: false, error: uErr.message });
+          liveClient = upd;
+        } else {
+          const trialEnds = new Date(Date.now() + 7 * 86400000).toISOString();
+          const { data: ins, error: iErr } = await supabase
+            .from('clients')
+            .insert({
+              company_name: companyName,
+              email,
+              phone: phone || null,
+              plan_tier: planTier,
+              is_active: true,
+              is_suspended: false,
+              trial_ends_at: trialEnds,
+            })
+            .select('id,company_name,email,plan_tier')
+            .single();
+          if (iErr) return res.status(500).json({ ok: false, error: iErr.message });
+          liveClient = ins;
+        }
+
+        await supabase
+          .from('signup_leads')
+          .update({
+            status: 'converted',
+            company_name: companyName,
+            phone: phone || null,
+            admin_notes: body.notes || 'Activated & made live by Admin',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', id);
+
+        return res.json({
+          ok: true,
+          message: `Seller "${liveClient.company_name}" is now LIVE (${liveClient.plan_tier.toUpperCase()}).`,
+          client: liveClient,
+        });
+      }
+
+      if (item_type === 'enquiry') {
+        const targetClientId = String(body.client_id || '').trim();
+        if (!targetClientId) {
+          return res.status(400).json({ ok: false, error: 'Select a target Seller to assign this enquiry.' });
+        }
+
+        const { data: updated, error } = await supabase
+          .from('leads')
+          .update({
+            client_id: targetClientId,
+            buyer_name: String(body.buyer_name || 'Buyer').trim(),
+            buyer_phone: String(body.phone || '').trim(),
+            buyer_email: String(body.email || '').trim(),
+            product_name: String(body.product_name || 'Product Enquiry').trim(),
+            original_message: String(body.message || '').trim(),
+            reply_status: 'pending',
+          })
+          .eq('id', id)
+          .select('id,buyer_name,client_id,product_name')
+          .single();
+
+        if (error) return res.status(500).json({ ok: false, error: error.message });
+        return res.json({
+          ok: true,
+          message: `Enquiry "${updated.buyer_name}" updated and LIVE in seller dashboard.`,
+          lead: updated,
+        });
+      }
+
+      return res.status(400).json({ ok: false, error: 'Invalid item_type' });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   return router;
 }
