@@ -757,5 +757,239 @@ export default function createCoreCrmRoutes(supabase) {
     }
   });
 
+  // -------------------------------------------------------
+  // 6. ADMIN ONE-STOP LEAD SYNC DIAGNOSTICS & ACTIONS
+  // -------------------------------------------------------
+  router.get('/admin/sync-status', async (req, res) => {
+    try {
+      const [clientsRes, intsRes, leadsRes] = await Promise.all([
+        supabase
+          .from('clients')
+          .select('id,company_name,email,plan_tier,is_active,is_suspended')
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('integrations')
+          .select('client_id,provider,is_enabled,credentials,webhook_token,updated_at'),
+        supabase
+          .from('leads')
+          .select('client_id,source,created_at')
+          .order('created_at', { ascending: false })
+          .limit(2000),
+      ]);
+
+      if (clientsRes.error) return res.status(500).json({ ok: false, error: clientsRes.error.message });
+
+      const intsByClient = {};
+      for (const row of intsRes.data || []) {
+        if (!intsByClient[row.client_id]) intsByClient[row.client_id] = {};
+        intsByClient[row.client_id][row.provider] = row;
+      }
+
+      const leadStats = {};
+      for (const l of leadsRes.data || []) {
+        if (!leadStats[l.client_id]) {
+          leadStats[l.client_id] = { total: 0, last_source: l.source || 'other', last_at: l.created_at };
+        }
+        leadStats[l.client_id].total += 1;
+      }
+
+      const maskToken = (t) => {
+        const s = String(t || '').trim();
+        if (!s) return null;
+        return s.length <= 6 ? '****' : `****${s.slice(-4)}`;
+      };
+
+      const sellers = (clientsRes.data || []).map((c) => {
+        const m = intsByClient[c.id] || {};
+        const ti = m.tradeindia;
+        const tiCreds = ti?.credentials || {};
+        const tiMissing = ['api_url', 'user_id', 'profile_id', 'api_key'].filter(
+          (k) => !String(tiCreds[k] || '').trim()
+        );
+
+        const bs = m.bs_sangnex;
+        const im = m.indiamart;
+        const wa = m.whatsapp;
+        const waCreds = wa?.credentials || {};
+
+        return {
+          client_id: c.id,
+          company_name: c.company_name || 'Unnamed Seller',
+          email: c.email || '',
+          plan_tier: c.plan_tier || 'trial',
+          is_active: c.is_active !== false,
+          is_suspended: Boolean(c.is_suspended),
+          leads: leadStats[c.id] || { total: 0, last_source: null, last_at: null },
+          bs_sangnex: {
+            enabled: Boolean(bs?.is_enabled),
+            has_token: Boolean(bs?.webhook_token),
+            token_hint: maskToken(bs?.webhook_token),
+            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
+          },
+          tradeindia: {
+            enabled: Boolean(ti?.is_enabled),
+            ready: Boolean(ti?.is_enabled) && tiMissing.length === 0,
+            missing_fields: tiMissing,
+          },
+          indiamart: {
+            enabled: Boolean(im?.is_enabled),
+            has_token: Boolean(im?.webhook_token),
+            token_hint: maskToken(im?.webhook_token),
+          },
+          whatsapp: {
+            enabled: Boolean(wa?.is_enabled),
+            has_phone_id: Boolean(String(waCreds.phone_number_id || '').trim()),
+            has_token: Boolean(String(waCreds.access_token || '').trim()),
+          },
+        };
+      });
+
+      return res.json({ ok: true, sellers, checked_at: new Date().toISOString() });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/admin/test-webhook/:clientId', async (req, res) => {
+    try {
+      const { clientId } = req.params;
+      const { data: bs } = await supabase
+        .from('integrations')
+        .select('client_id,is_enabled,webhook_token')
+        .eq('client_id', clientId)
+        .eq('provider', 'bs_sangnex')
+        .single();
+
+      if (!bs) {
+        return res.json({ ok: false, error: 'BS SANGNEX integration row not found for this seller.' });
+      }
+      if (!bs.webhook_token) {
+        return res.json({ ok: false, error: 'Webhook token is empty. Generate/Save token in Seller Settings.' });
+      }
+
+      const webhookUrl = `https://akd-saas-backend.onrender.com/api/webhook/bssangnex`;
+      return res.json({
+        ok: true,
+        enabled: Boolean(bs.is_enabled),
+        token_hint: `****${String(bs.webhook_token).slice(-4)}`,
+        webhook_url: webhookUrl,
+        message: bs.is_enabled
+          ? 'Webhook ready! Match this token inside seller.bssangnex.com CRM Sync settings.'
+          : 'Token exists, but BS SANGNEX toggle is currently OFF.',
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.post('/admin/sync-tradeindia/:clientId', async (req, res) => {
+    try {
+      const { clientId } = req.params;
+      const { data: ti } = await supabase
+        .from('integrations')
+        .select('*')
+        .eq('client_id', clientId)
+        .eq('provider', 'tradeindia')
+        .single();
+
+      if (!ti || !ti.is_enabled) {
+        return res.json({ ok: false, error: 'TradeIndia is not enabled for this seller.' });
+      }
+
+      const creds = ti.credentials || {};
+      const missing = ['api_url', 'user_id', 'profile_id', 'api_key'].filter(
+        (k) => !String(creds[k] || '').trim()
+      );
+      if (missing.length > 0) {
+        return res.json({
+          ok: false,
+          error: `Missing TradeIndia credentials: ${missing.join(', ')}`,
+        });
+      }
+
+      const today = new Date().toISOString().slice(0, 10);
+      const sevenDaysAgo = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+      const sep = String(creds.api_url).includes('?') ? '&' : '?';
+      const url = `${creds.api_url}${sep}userid=${encodeURIComponent(
+        creds.user_id
+      )}&profile_id=${encodeURIComponent(creds.profile_id)}&key=${encodeURIComponent(
+        creds.api_key
+      )}&from_date=${sevenDaysAgo}&to_date=${today}`;
+
+      const r = await fetch(url);
+      const text = await r.text();
+      if (!r.ok) {
+        return res.json({
+          ok: false,
+          http_status: r.status,
+          error: `TradeIndia API returned HTTP ${r.status}: ${text.slice(0, 220)}`,
+        });
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        return res.json({
+          ok: false,
+          error: `TradeIndia returned non-JSON response: ${text.slice(0, 220)}`,
+        });
+      }
+
+      if (!Array.isArray(payload)) {
+        return res.json({
+          ok: false,
+          error: `TradeIndia returned an object instead of leads array: ${JSON.stringify(payload).slice(0, 220)}`,
+        });
+      }
+
+      let inserted = 0;
+      let skipped = 0;
+      for (const item of payload.slice(0, 20)) {
+        const buyerPhone = String(item.sender_mobile || item.mobile || '').trim();
+        const productName = String(item.subject || item.product_name || 'TradeIndia Enquiry').trim();
+        if (!buyerPhone) {
+          skipped += 1;
+          continue;
+        }
+        const { data: existing } = await supabase
+          .from('leads')
+          .select('id')
+          .eq('client_id', clientId)
+          .eq('buyer_phone', buyerPhone)
+          .eq('product_name', productName)
+          .limit(1);
+
+        if (existing && existing.length > 0) {
+          skipped += 1;
+          continue;
+        }
+
+        const { error: insErr } = await supabase.from('leads').insert({
+          client_id: clientId,
+          buyer_name: item.sender_name || 'TradeIndia Buyer',
+          buyer_phone: buyerPhone,
+          buyer_email: item.sender_email || '',
+          product_name: productName,
+          original_message: item.message || '',
+          source: 'tradeindia',
+          reply_status: 'pending',
+          quote_sent: false,
+        });
+        if (!insErr) inserted += 1;
+      }
+
+      return res.json({
+        ok: true,
+        fetched: payload.length,
+        inserted,
+        skipped,
+        range: `${sevenDaysAgo} to ${today}`,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
   return router;
 }
