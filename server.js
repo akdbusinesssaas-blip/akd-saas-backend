@@ -7,7 +7,7 @@ import Razorpay from 'razorpay';
 import PDFDocument from 'pdfkit';
 import { createClient } from '@supabase/supabase-js';
 import voiceCallingRoutes from './voice-calling-routes.js';
-import createCoreCrmRoutes from './routes/core-crm-routes.js';
+import createCoreCrmRoutes, { logWebhookEvent } from './routes/core-crm-routes.js';
 
 const app = express();
 app.use(cors());
@@ -802,11 +802,34 @@ res.status(500).json({ error: err.message });
 }
 });
 app.post('/api/webhooks/indiamart/:webhookToken', async (req, res) => {
+const incomingToken = String(req.params.webhookToken || '').trim();
 try {
-const { data: imInt } = await supabase.from('integrations').select('client_id, is_enabled').eq('webhook_token', req.params.webhookToken).single();
-if (!imInt || !imInt.is_enabled) return res.status(404).json({ error: 'Integration not found or disabled' });
+const { data: imInt } = await supabase.from('integrations').select('client_id, is_enabled').eq('webhook_token', incomingToken).single();
+if (!imInt || !imInt.is_enabled) {
+await logWebhookEvent(supabase, {
+client_id: imInt?.client_id || null,
+provider: 'indiamart',
+status: 'failed',
+error_message: !imInt ? 'Invalid IndiaMART webhook token' : 'IndiaMART integration is disabled',
+http_status: 404,
+token: incomingToken,
+payload: req.body
+});
+return res.status(404).json({ error: 'Integration not found or disabled' });
+}
 const { data: client } = await supabase.from('clients').select('*').eq('id', imInt.client_id).single();
-if (!client) return res.status(404).json({ error: 'Client not found' });
+if (!client) {
+await logWebhookEvent(supabase, {
+client_id: imInt.client_id,
+provider: 'indiamart',
+status: 'failed',
+error_message: 'Client record not found for this IndiaMART token',
+http_status: 404,
+token: incomingToken,
+payload: req.body
+});
+return res.status(404).json({ error: 'Client not found' });
+}
 const body = req.body?.RESPONSE || req.body || {};
 const result = await processIncomingLead({
 client,
@@ -817,19 +840,71 @@ productName: body.QUERY_PRODUCT_NAME || body.SUBJECT || body.subject || 'Product
 message: body.QUERY_MESSAGE || body.query_message || '',
 source: 'indiamart'
 });
+await logWebhookEvent(supabase, {
+client_id: client.id,
+provider: 'indiamart',
+status: 'success',
+error_message: `Lead synced (reply: ${result.replyStatus})`,
+http_status: 200,
+token: incomingToken,
+payload: req.body
+});
 res.json({ ok: true, ...result });
 } catch (err) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'indiamart',
+status: 'failed',
+error_message: err.message,
+http_status: 500,
+token: incomingToken,
+payload: req.body
+});
 res.status(500).json({ error: err.message });
 }
 });
 app.post('/api/webhooks/bssangnex/:webhookToken', async (req, res) => {
+const incomingToken = String(req.params.webhookToken || '').trim();
 try {
-const { data: intRow } = await supabase.from('integrations').select('client_id, is_enabled').eq('webhook_token', String(req.params.webhookToken || '').trim()).single();
-if (!intRow) return res.status(404).json({ ok: false, error: 'Invalid BS SANGNEX webhook token' });
+const { data: intRow } = await supabase.from('integrations').select('client_id, is_enabled').eq('webhook_token', incomingToken).single();
+if (!intRow) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: 'Invalid BS SANGNEX webhook token',
+http_status: 404,
+token: incomingToken,
+payload: req.body
+});
+return res.status(404).json({ ok: false, error: 'Invalid BS SANGNEX webhook token' });
+}
 const { data: client } = await supabase.from('clients').select('*').eq('id', intRow.client_id).single();
-if (!client) return res.status(404).json({ ok: false, error: 'Client not found' });
+if (!client) {
+await logWebhookEvent(supabase, {
+client_id: intRow.client_id,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: 'Client record not found for this BS SANGNEX token',
+http_status: 404,
+token: incomingToken,
+payload: req.body
+});
+return res.status(404).json({ ok: false, error: 'Client not found' });
+}
 const body = req.body || {};
-if (body.event === 'connection_test') return res.json({ ok: true, message: 'BS SANGNEX connected to BS Sangnex AI CRM!', company_name: client.company_name });
+if (body.event === 'connection_test') {
+await logWebhookEvent(supabase, {
+client_id: client.id,
+provider: 'bs_sangnex',
+status: 'success',
+error_message: 'Connection test OK',
+http_status: 200,
+token: incomingToken,
+payload: body
+});
+return res.json({ ok: true, message: 'BS SANGNEX connected to BS Sangnex AI CRM!', company_name: client.company_name });
+}
 const list = Array.isArray(body.leads) && body.leads.length > 0 ? body.leads.slice(0, 50) : [body];
 const results = [];
 for (const lead of list) {
@@ -844,21 +919,83 @@ message,
 source: 'bs_sangnex'
 }));
 }
+await logWebhookEvent(supabase, {
+client_id: client.id,
+provider: 'bs_sangnex',
+status: 'success',
+error_message: `Synced ${results.length} lead(s)`,
+http_status: 200,
+token: incomingToken,
+payload: body
+});
 res.json({ ok: true, synced_count: results.length, results });
 } catch (err) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: err.message,
+http_status: 500,
+token: incomingToken,
+payload: req.body
+});
 res.status(500).json({ ok: false, error: err.message });
 }
 });
 app.post('/api/webhook/bssangnex', async (req, res) => {
-try {
 const token = String(req.headers['x-api-key'] || '').trim();
-if (!token || token.length < 8) return res.status(401).json({ ok: false, error: 'Missing or invalid x-api-key header' });
+try {
+if (!token || token.length < 8) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: 'Missing or invalid x-api-key header',
+http_status: 401,
+token,
+payload: req.body
+});
+return res.status(401).json({ ok: false, error: 'Missing or invalid x-api-key header' });
+}
 const { data: intRow } = await supabase.from('integrations').select('client_id, is_enabled').eq('webhook_token', token).single();
-if (!intRow) return res.status(403).json({ ok: false, error: 'Invalid BS SANGNEX API Key' });
+if (!intRow) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: 'Invalid BS SANGNEX API Key',
+http_status: 403,
+token,
+payload: req.body
+});
+return res.status(403).json({ ok: false, error: 'Invalid BS SANGNEX API Key' });
+}
 const { data: client } = await supabase.from('clients').select('*').eq('id', intRow.client_id).single();
-if (!client) return res.status(404).json({ ok: false, error: 'Client not found' });
+if (!client) {
+await logWebhookEvent(supabase, {
+client_id: intRow.client_id,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: 'Client record not found for this BS SANGNEX API Key',
+http_status: 404,
+token,
+payload: req.body
+});
+return res.status(404).json({ ok: false, error: 'Client not found' });
+}
 const body = req.body || {};
-if (body.event === 'connection_test') return res.json({ ok: true, message: 'BS SANGNEX connected to BS Sangnex AI CRM!', company_name: client.company_name });
+if (body.event === 'connection_test') {
+await logWebhookEvent(supabase, {
+client_id: client.id,
+provider: 'bs_sangnex',
+status: 'success',
+error_message: 'Connection test OK',
+http_status: 200,
+token,
+payload: body
+});
+return res.json({ ok: true, message: 'BS SANGNEX connected to BS Sangnex AI CRM!', company_name: client.company_name });
+}
 const list = Array.isArray(body.leads) && body.leads.length > 0 ? body.leads.slice(0, 50) : [body];
 const results = [];
 for (const lead of list) {
@@ -873,8 +1010,26 @@ message,
 source: 'bs_sangnex'
 }));
 }
+await logWebhookEvent(supabase, {
+client_id: client.id,
+provider: 'bs_sangnex',
+status: 'success',
+error_message: `Synced ${results.length} lead(s)`,
+http_status: 200,
+token,
+payload: body
+});
 res.json({ ok: true, synced_count: results.length, results });
 } catch (err) {
+await logWebhookEvent(supabase, {
+client_id: null,
+provider: 'bs_sangnex',
+status: 'failed',
+error_message: err.message,
+http_status: 500,
+token,
+payload: req.body
+});
 res.status(500).json({ ok: false, error: err.message });
 }
 });
