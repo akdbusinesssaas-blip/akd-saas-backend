@@ -221,7 +221,7 @@ export default function createCoreCrmRoutes(supabase) {
       }
       if (typeof body.is_suspended === 'boolean') updates.is_suspended = body.is_suspended;
       if (typeof body.is_active === 'boolean') updates.is_active = body.is_active;
-      if (body.plivo_number !== undefined) updates.plivo_number = String(body.plivo_number || '').trim() || null;
+      if (body.plivo_number !== undefined) updates.plivo_number = String(body.plivo_number || '').trim() || '';
       if (body.voice_minutes_limit !== undefined && !Number.isNaN(Number(body.voice_minutes_limit))) {
         updates.voice_minutes_limit = Number(body.voice_minutes_limit);
       }
@@ -230,14 +230,45 @@ export default function createCoreCrmRoutes(supabase) {
         updates.trial_extended_until = body.trial_extended_until || null;
       }
 
+      let authSyncNote = null;
       if (body.email !== undefined || body.phone !== undefined) {
         const currentSd =
           existing.supplier_details && typeof existing.supplier_details === 'object'
             ? { ...existing.supplier_details }
             : {};
-        if (body.email !== undefined) currentSd.email = String(body.email || '').trim().toLowerCase();
+        const newEmail = body.email !== undefined ? String(body.email || '').trim().toLowerCase() : '';
+        if (body.email !== undefined) currentSd.email = newEmail;
         if (body.phone !== undefined) currentSd.phone = String(body.phone || '').trim();
         updates.supplier_details = currentSd;
+
+        // Keep login account (auth.users / owner_id) in sync with updated email
+        if (newEmail && newEmail.includes('@')) {
+          try {
+            const { data: usersData, error: listErr } = await supabase.auth.admin.listUsers({ perPage: 1000 });
+            const matchedUser = !listErr && Array.isArray(usersData?.users)
+              ? usersData.users.find((u) => String(u.email || '').trim().toLowerCase() === newEmail)
+              : null;
+
+            if (matchedUser) {
+              // Link this updated company row directly to the existing login user
+              updates.owner_id = matchedUser.id;
+              authSyncNote = `Login owner_id linked to ${newEmail}.`;
+            } else if (existing.owner_id) {
+              // Update the linked Auth user's login email
+              const { error: authUpdErr } = await supabase.auth.admin.updateUserById(
+                existing.owner_id,
+                { email: newEmail, email_confirm: true }
+              );
+              authSyncNote = authUpdErr
+                ? `Saved in clients, but auth email update failed: ${authUpdErr.message}`
+                : `Auth login email updated to ${newEmail}.`;
+            } else {
+              authSyncNote = `No Auth user found yet for ${newEmail} (link when user signs up).`;
+            }
+          } catch (authErr) {
+            authSyncNote = `Saved in clients (auth sync skipped: ${authErr?.message || 'error'}).`;
+          }
+        }
       }
 
       if (body.feature_flags && typeof body.feature_flags === 'object') {
@@ -258,7 +289,7 @@ export default function createCoreCrmRoutes(supabase) {
         .single();
 
       if (updErr) return res.status(500).json({ ok: false, error: updErr.message });
-      return res.json({ ok: true, client: updated, message: 'Seller details updated & saved.' });
+      return res.json({ ok: true, client: updated, auth_sync_note: authSyncNote, message: 'Seller details updated & saved.' + (authSyncNote ? ' ' + authSyncNote : '') });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
@@ -974,7 +1005,7 @@ export default function createCoreCrmRoutes(supabase) {
         supabase
           .from('webhook_logs')
           .select('client_id,provider,status,error_message,http_status,token_hint,created_at')
-          .in('provider', ['bs_sangnex', 'indiamart'])
+          .in('provider', ['bs_sangnex', 'indiamart', 'tradeindia', 'justdial', 'whatsapp'])
           .order('created_at', { ascending: false })
           .limit(200),
       ]);
@@ -1017,6 +1048,7 @@ export default function createCoreCrmRoutes(supabase) {
 
         const bs = m.bs_sangnex;
         const im = m.indiamart;
+        const jd = m.justdial;
         const wa = m.whatsapp;
         const waCreds = wa?.credentials || {};
 
@@ -1045,6 +1077,12 @@ export default function createCoreCrmRoutes(supabase) {
             has_token: Boolean(im?.webhook_token),
             token_hint: maskTokenHint(im?.webhook_token),
             webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
+          },
+          justdial: {
+            enabled: Boolean(jd?.is_enabled),
+            has_token: Boolean(jd?.webhook_token),
+            token_hint: maskTokenHint(jd?.webhook_token),
+            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
           },
           whatsapp: {
             enabled: Boolean(wa?.is_enabled),
@@ -1076,11 +1114,22 @@ export default function createCoreCrmRoutes(supabase) {
         .eq('provider', provider)
         .single();
 
-      const label = provider === 'indiamart' ? 'IndiaMART' : 'BS SANGNEX';
-      const webhookUrl =
-        provider === 'indiamart'
-          ? 'https://akd-saas-backend.onrender.com/api/webhook/indiamart'
-          : 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex';
+      const labelMap = {
+        indiamart: 'IndiaMART',
+        tradeindia: 'TradeIndia',
+        justdial: 'Justdial',
+        whatsapp: 'WhatsApp',
+        bs_sangnex: 'BS SANGNEX',
+      };
+      const urlMap = {
+        indiamart: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
+        tradeindia: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
+        justdial: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
+        whatsapp: 'https://akd-saas-backend.onrender.com/api/webhooks/whatsapp',
+        bs_sangnex: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
+      };
+      const label = labelMap[provider] || provider.toUpperCase();
+      const webhookUrl = urlMap[provider] || 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync';
 
       if (!row) {
         await logWebhookEvent(supabase, {
