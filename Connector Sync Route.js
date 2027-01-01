@@ -2,16 +2,8 @@
  * EXACT RECEIVER ROUTE FOR BS SANGNEX AI CRM BACKEND (akd-saas-backend)
  * Matched verbatim to main Supabase table `public.leads` (no duplicate filter).
  *
- * 1) Drop this file into your `akd-saas-backend` root folder.
- * 2) In `akd-saas-backend/server.js`, add these 2 lines:
- *      import connectorSyncRoute from './connector-sync-route.js';
- *      app.use('/api/webhooks', connectorSyncRoute);
- * 3) Add to main Render (`akd-saas-backend`) Environment:
- *      CONNECTOR_SYNC_SECRET=<same strong secret as connector MAIN_CRM_SYNC_SECRET>
- * 4) Add to new Connector Render (`bs-sangnex-connector-v2`) Environment:
- *      MAIN_CRM_SYNC_URL=https://akd-saas-backend.onrender.com/api/webhooks/connector-sync
- *      MAIN_CRM_SYNC_SECRET=<same secret>
- *      MAIN_CRM_SYNC_ENABLED=true
+ * File name MUST stay: `Connector Sync Route.js`
+ * (matches `import connectorSyncRoute from './Connector Sync Route.js';` in server.js)
  */
 import crypto from 'crypto';
 import { Router } from 'express';
@@ -75,6 +67,9 @@ router.post('/connector-sync', async (req, res) => {
   }
 
   const label = String(source_label || source || 'Webhook').trim();
+  // Must be lowercase to satisfy `leads_source_check` in main Supabase
+  const normalizedSource = String(source || label || 'webhook').trim().toLowerCase();
+
   const fullMessage = [
     `[Source: ${label}]`,
     city ? `City: ${city}` : '',
@@ -87,7 +82,7 @@ router.post('/connector-sync', async (req, res) => {
   // NO duplicate filter: inserts EVERY enquiry into `public.leads`
   const leadRow = {
     client_id: String(seller_id).trim(),
-    source: label,
+    source: normalizedSource,
     external_query_id: external_ref || connector_lead_id || null,
     buyer_name: name || 'New Lead',
     buyer_phone: phone || '',
@@ -97,7 +92,7 @@ router.post('/connector-sync', async (req, res) => {
     original_message: message || '',
     raw_payload: {
       connector_lead_id: connector_lead_id || null,
-      source: source || 'webhook',
+      source: normalizedSource,
       source_label: label,
       city: city || '',
       quantity: quantity || '',
@@ -115,10 +110,12 @@ router.post('/connector-sync', async (req, res) => {
       .single();
 
     if (error) {
+      console.error('[connector-sync] insert failed:', error.message);
       return res.status(500).json({ ok: false, error: error.message });
     }
     return res.status(201).json({ ok: true, lead: data });
   } catch (err) {
+    console.error('[connector-sync] unexpected error:', err?.message || err);
     return res.status(500).json({ ok: false, error: err?.message || 'Insert failed' });
   }
 });
