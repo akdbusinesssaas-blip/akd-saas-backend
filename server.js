@@ -8,6 +8,7 @@ import PDFDocument from 'pdfkit';
 import { createClient } from '@supabase/supabase-js';
 import voiceCallingRoutes from './voice-calling-routes.js';
 import createCoreCrmRoutes, { logWebhookEvent } from './routes/core-crm-routes.js';
+import connectorSyncRoute from './Connector Sync Route.js';
 
 const app = express();
 app.use(cors());
@@ -20,6 +21,8 @@ app.use(
 );
 app.use(express.urlencoded({ extended: true }));
 app.use(voiceCallingRoutes);
+app.use('/api/webhooks', connectorSyncRoute);
+
 const supabase = createClient(
 process.env.SUPABASE_URL,
 process.env.SUPABASE_SERVICE_ROLE_KEY
