@@ -1,6 +1,7 @@
-// routes/core-crm-routes.js (ES Module)
+// routes/core-crm-routes.js (Hardened ES Module)
+// Compatible with Gmail (Google OAuth) & Email OTP (Supabase Bearer JWT)
 // Mount in server.js:
-//   import createCoreCrmRoutes, { logWebhookEvent } from './routes/core-crm-routes.js';
+//   import createCoreCrmRoutes, { logWebhookEvent, logAuditEvent } from './routes/core-crm-routes.js';
 //   app.use('/api/crm', createCoreCrmRoutes(supabase));
 
 import express from 'express';
@@ -23,17 +24,7 @@ function maskTokenHint(t) {
   return s.length <= 6 ? '****' : `****${s.slice(-4)}`;
 }
 
-// Reusable helper: call this inside your BS SANGNEX & IndiaMART webhook handlers
-// Example:
-//   await logWebhookEvent(supabase, {
-//     client_id: client?.id || null,
-//     provider: 'bs_sangnex', // or 'indiamart'
-//     status: 'failed',       // 'failed' | 'success' | 'skipped'
-//     error_message: 'Invalid webhook token',
-//     http_status: 401,
-//     token: incomingToken,
-//     payload: req.body,
-//   });
+// Reusable helper: logs every webhook event (BS SANGNEX, IndiaMART, Justdial, TradeIndia, WhatsApp)
 export async function logWebhookEvent(supabase, entry = {}) {
   try {
     let preview = '';
@@ -58,6 +49,38 @@ export async function logWebhookEvent(supabase, entry = {}) {
   }
 }
 
+// Immutable Audit Log helper (Trust & Compliance)
+export async function logAuditEvent(supabase, entry = {}) {
+  try {
+    await supabase.from('audit_logs').insert({
+      actor_id: entry.actor_id || null,
+      actor_email: entry.actor_email || null,
+      actor_role: entry.actor_role || 'user',
+      client_id: entry.client_id || null,
+      action: String(entry.action || 'unknown'),
+      target_type: entry.target_type || null,
+      target_id: entry.target_id ? String(entry.target_id) : null,
+      details: entry.details && typeof entry.details === 'object' ? entry.details : {},
+    });
+  } catch {
+    // Non-blocking if audit_logs table not migrated yet
+  }
+}
+
+function getBearerToken(req) {
+  const h = String(req.headers.authorization || '').trim();
+  if (!h.toLowerCase().startsWith('bearer ')) return null;
+  return h.slice(7).trim() || null;
+}
+
+function getAdminEmails() {
+  const raw = process.env.ADMIN_EMAILS || process.env.ADMIN_EMAIL || '';
+  return raw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 function computeEffectiveFeatures(planTier, rawFlags) {
   const isPro = String(planTier || 'trial').toLowerCase() === 'pro';
   const flags = rawFlags && typeof rawFlags === 'object' ? rawFlags : {};
@@ -79,8 +102,12 @@ function computeEffectiveFeatures(planTier, rawFlags) {
   return { effective, raw: flags, hasAnyCrmTab };
 }
 
+// CSV escaping with formula injection protection (=, +, -, @, tab, CR)
 function escapeCsvCell(value) {
-  const str = String(value ?? '');
+  let str = String(value ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
   if (str.includes('"') || str.includes(',') || str.includes('\n')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -91,9 +118,26 @@ function normalizePhone(phone) {
   return String(phone || '').replace(/[^\d+]/g, '');
 }
 
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
+}
+
+// Safe sequential document number generator with Postgres RPC fallback
 async function generateSequentialDocNumber(supabase, clientId, docType) {
   const year = new Date().getFullYear();
   const prefix = docType === 'invoice' ? `INV-${year}-` : `QT-${year}-`;
+
+  // Try atomic Postgres RPC first (defined in supabase-migration.sql)
+  try {
+    const { data: rpcNum, error: rpcErr } = await supabase.rpc('next_doc_number', {
+      p_client_id: clientId,
+      p_doc_type: docType,
+      p_year: year,
+    });
+    if (!rpcErr && rpcNum) return String(rpcNum);
+  } catch {
+    // Fallback to query if RPC not yet installed
+  }
 
   const { data } = await supabase
     .from('quotations')
@@ -116,7 +160,237 @@ export default function createCoreCrmRoutes(supabase) {
   const router = express.Router();
 
   const getClientId = (req) =>
-    req.headers['x-client-id'] || req.query.client_id || req.body?.client_id || null;
+    req.authClientId ||
+    req.headers['x-client-id'] ||
+    req.query.client_id ||
+    req.body?.client_id ||
+    null;
+
+  // --- Supabase Bearer JWT Auth (supports Gmail OAuth & Email OTP) ---
+  async function verifyUser(req, res, next) {
+    try {
+      const token = getBearerToken(req);
+      if (!token) {
+        return res.status(401).json({ ok: false, error: 'Authentication required (missing Bearer token).' });
+      }
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data?.user) {
+        return res.status(401).json({ ok: false, error: 'Invalid or expired session token.' });
+      }
+      req.user = data.user;
+      const email = String(data.user.email || '').trim().toLowerCase();
+      req.isAdmin = getAdminEmails().includes(email);
+      return next();
+    } catch {
+      return res.status(401).json({ ok: false, error: 'Auth verification failed.' });
+    }
+  }
+
+  function requireAdmin(req, res, next) {
+    if (!req.isAdmin) {
+      return res.status(403).json({ ok: false, error: 'Admin access required.' });
+    }
+    return next();
+  }
+
+  // Resolves the seller's client_id & RBAC role (owner | manager | executive)
+  async function resolveClientAccess(req, res, next) {
+    try {
+      if (req.isAdmin) {
+        req.userRole = 'admin';
+        req.authClientId =
+          req.headers['x-client-id'] || req.query.client_id || req.body?.client_id || null;
+        return next();
+      }
+
+      const userId = req.user?.id;
+      const userEmail = String(req.user?.email || '').trim().toLowerCase();
+
+      // 1. Check if user is the client owner (by owner_id or email)
+      let ownerClient = null;
+      if (userId) {
+        const { data } = await supabase
+          .from('clients')
+          .select('id,plan_tier,is_suspended')
+          .eq('owner_id', userId)
+          .limit(1)
+          .maybeSingle();
+        ownerClient = data || null;
+      }
+      if (!ownerClient && userEmail) {
+        const { data } = await supabase
+          .from('clients')
+          .select('id,plan_tier,is_suspended')
+          .eq('email', userEmail)
+          .limit(1)
+          .maybeSingle();
+        ownerClient = data || null;
+      }
+
+      if (ownerClient) {
+        if (ownerClient.is_suspended) {
+          return res.status(403).json({ ok: false, error: 'Account is suspended. Contact support.' });
+        }
+        req.authClientId = ownerClient.id;
+        req.userRole = 'owner';
+        return next();
+      }
+
+      // 2. Check if user is an invited/active team member (RBAC)
+      if (userEmail) {
+        const { data: member } = await supabase
+          .from('team_members')
+          .select('id,client_id,role,status')
+          .eq('email', userEmail)
+          .neq('status', 'disabled')
+          .limit(1)
+          .maybeSingle();
+
+        if (member) {
+          req.authClientId = member.client_id;
+          req.userRole = String(member.role || 'executive').toLowerCase();
+          req.teamMemberId = member.id;
+          return next();
+        }
+      }
+
+      return res.status(403).json({ ok: false, error: 'No active seller account linked to this login.' });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+
+  function requireOwnerOrAdmin(req, res, next) {
+    if (req.isAdmin || req.userRole === 'owner' || req.userRole === 'manager') {
+      return next();
+    }
+    return res.status(403).json({ ok: false, error: 'Only the Account Owner or Manager can perform this action.' });
+  }
+
+  // Enforce JWT auth on ALL /api/crm routes
+  router.use(verifyUser);
+
+  // Enforce Admin check on all /admin/* routes
+  router.use('/admin', requireAdmin);
+
+  // Enforce Client + RBAC resolution on all non-admin seller routes
+  router.use((req, res, next) => {
+    if (req.path.startsWith('/admin')) return next();
+    return resolveClientAccess(req, res, next);
+  });
+
+  // Restrict CSV export & team management to Owner/Manager/Admin
+  router.use('/leads/export-csv', requireOwnerOrAdmin);
+  router.use('/leads/import-csv', requireOwnerOrAdmin);
+  router.use('/team/invite', requireOwnerOrAdmin);
+
+  // -------------------------------------------------------
+  // NEW: ONBOARDING CHECKLIST PROGRESS (Seller Experience)
+  // -------------------------------------------------------
+  router.get('/onboarding-status', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      if (!clientId) return res.status(400).json({ ok: false, error: 'Missing client_id' });
+
+      const [clientRes, intRes, leadRes] = await Promise.all([
+        supabase.from('clients').select('id,company_name,email,phone,logo_url').eq('id', clientId).maybeSingle(),
+        supabase.from('integrations').select('provider,is_enabled,webhook_token').eq('client_id', clientId),
+        supabase.from('leads').select('id', { count: 'exact', head: true }).eq('client_id', clientId),
+      ]);
+
+      const c = clientRes.data || {};
+      const hasProfile = Boolean(c.company_name && (c.phone || c.email));
+      const hasIntegration = (intRes.data || []).some((i) => i.is_enabled);
+      const hasFirstLead = (leadRes.count || 0) > 0;
+      const steps = [
+        { key: 'profile', label: 'Company profile & contact details', done: hasProfile },
+        { key: 'integration', label: 'Connect at least 1 lead source', done: hasIntegration },
+        { key: 'first_lead', label: 'Receive first enquiry / test lead', done: hasFirstLead },
+      ];
+      const completed = steps.filter((s) => s.done).length;
+      return res.json({
+        ok: true,
+        progress_percent: Math.round((completed / steps.length) * 100),
+        completed,
+        total: steps.length,
+        steps,
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // NEW: RBAC-FILTERED LEADS LIST (Executives see assigned leads only)
+  // -------------------------------------------------------
+  router.get('/leads', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      if (!clientId) return res.status(400).json({ ok: false, error: 'Missing client_id' });
+
+      let query = supabase
+        .from('leads')
+        .select('*')
+        .eq('client_id', clientId)
+        .order('created_at', { ascending: false })
+        .limit(Math.min(Number(req.query.limit) || 100, 500));
+
+      if (req.userRole === 'executive' && req.teamMemberId) {
+        query = query.eq('assigned_to', req.teamMemberId);
+      }
+
+      if (req.query.score) {
+        query = query.eq('lead_score', String(req.query.score).toLowerCase());
+      }
+
+      const { data, error } = await query;
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, role: req.userRole, leads: data || [] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // NEW: ADMIN IMMUTABLE AUDIT LOGS
+  // -------------------------------------------------------
+  router.get('/admin/audit-logs', async (req, res) => {
+    try {
+      const limit = Math.min(Number(req.query.limit) || 100, 300);
+      const { data, error } = await supabase
+        .from('audit_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, logs: data || [] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // -------------------------------------------------------
+  // NEW: ADMIN WEBHOOK RETRY QUEUE STATUS
+  // -------------------------------------------------------
+  router.get('/admin/webhook-queue', async (req, res) => {
+    try {
+      const statusFilter = String(req.query.status || '').trim().toLowerCase();
+      let query = supabase
+        .from('webhook_queue')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(100);
+      if (['pending', 'processing', 'done', 'dead'].includes(statusFilter)) {
+        query = query.eq('status', statusFilter);
+      }
+      const { data, error } = await query;
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, items: data || [] });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
 
   // -------------------------------------------------------
   // 0. PER-CLIENT FEATURE FLAGS
@@ -130,7 +404,7 @@ export default function createCoreCrmRoutes(supabase) {
         .from('clients')
         .select('*')
         .eq('id', clientId)
-        .single();
+        .maybeSingle();
 
       if (error || !client) {
         return res.status(404).json({ ok: false, error: 'Client not found' });
@@ -176,7 +450,7 @@ export default function createCoreCrmRoutes(supabase) {
         .update({ feature_flags: cleanFlags })
         .eq('id', client_id)
         .select('id,company_name,plan_tier,feature_flags')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
@@ -208,7 +482,7 @@ export default function createCoreCrmRoutes(supabase) {
         .from('clients')
         .select('*')
         .eq('id', id)
-        .single();
+        .maybeSingle();
 
       if (exErr || !existing) {
         return res.status(404).json({ ok: false, error: 'Seller not found' });
@@ -221,7 +495,7 @@ export default function createCoreCrmRoutes(supabase) {
       }
       if (typeof body.is_suspended === 'boolean') updates.is_suspended = body.is_suspended;
       if (typeof body.is_active === 'boolean') updates.is_active = body.is_active;
-      if (body.plivo_number !== undefined) updates.plivo_number = String(body.plivo_number || '').trim() || '';
+      if (body.plivo_number !== undefined) updates.plivo_number = String(body.plivo_number || '').trim() || null;
       if (body.voice_minutes_limit !== undefined && !Number.isNaN(Number(body.voice_minutes_limit))) {
         updates.voice_minutes_limit = Number(body.voice_minutes_limit);
       }
@@ -229,46 +503,53 @@ export default function createCoreCrmRoutes(supabase) {
       if (body.trial_extended_until !== undefined) {
         updates.trial_extended_until = body.trial_extended_until || null;
       }
+      if (body.trial_ends_at !== undefined) {
+        updates.trial_ends_at = body.trial_ends_at || null;
+      }
+      if (body.ai_settings && typeof body.ai_settings === 'object') {
+        const prevAi =
+          existing.ai_settings && typeof existing.ai_settings === 'object'
+            ? existing.ai_settings
+            : {};
+        const a = body.ai_settings;
+        updates.ai_settings = {
+          ...prevAi,
+          auto_reply_enabled:
+            typeof a.auto_reply_enabled === 'boolean'
+              ? a.auto_reply_enabled
+              : prevAi.auto_reply_enabled !== false,
+          max_replies_per_lead:
+            a.max_replies_per_lead !== undefined
+              ? Math.max(1, Math.min(Number(a.max_replies_per_lead) || 6, 50))
+              : Number(prevAi.max_replies_per_lead || 6),
+          default_language:
+            a.default_language !== undefined
+              ? String(a.default_language || 'auto').slice(0, 60)
+              : prevAi.default_language || 'auto',
+          knowledge_base:
+            a.knowledge_base !== undefined
+              ? String(a.knowledge_base || '').slice(0, 6000)
+              : prevAi.knowledge_base || '',
+          faqs:
+            a.faqs !== undefined
+              ? String(a.faqs || '').slice(0, 4000)
+              : prevAi.faqs || '',
+          guardrails:
+            a.guardrails !== undefined
+              ? String(a.guardrails || '').slice(0, 2000)
+              : prevAi.guardrails || '',
+          updated_at: new Date().toISOString(),
+        };
+      }
 
-      let authSyncNote = null;
       if (body.email !== undefined || body.phone !== undefined) {
         const currentSd =
           existing.supplier_details && typeof existing.supplier_details === 'object'
             ? { ...existing.supplier_details }
             : {};
-        const newEmail = body.email !== undefined ? String(body.email || '').trim().toLowerCase() : '';
-        if (body.email !== undefined) currentSd.email = newEmail;
+        if (body.email !== undefined) currentSd.email = String(body.email || '').trim().toLowerCase();
         if (body.phone !== undefined) currentSd.phone = String(body.phone || '').trim();
         updates.supplier_details = currentSd;
-
-        // Keep login account (auth.users / owner_id) in sync with updated email
-        if (newEmail && newEmail.includes('@')) {
-          try {
-            const { data: usersData, error: listErr } = await supabase.auth.admin.listUsers({ perPage: 1000 });
-            const matchedUser = !listErr && Array.isArray(usersData?.users)
-              ? usersData.users.find((u) => String(u.email || '').trim().toLowerCase() === newEmail)
-              : null;
-
-            if (matchedUser) {
-              // Link this updated company row directly to the existing login user
-              updates.owner_id = matchedUser.id;
-              authSyncNote = `Login owner_id linked to ${newEmail}.`;
-            } else if (existing.owner_id) {
-              // Update the linked Auth user's login email
-              const { error: authUpdErr } = await supabase.auth.admin.updateUserById(
-                existing.owner_id,
-                { email: newEmail, email_confirm: true }
-              );
-              authSyncNote = authUpdErr
-                ? `Saved in clients, but auth email update failed: ${authUpdErr.message}`
-                : `Auth login email updated to ${newEmail}.`;
-            } else {
-              authSyncNote = `No Auth user found yet for ${newEmail} (link when user signs up).`;
-            }
-          } catch (authErr) {
-            authSyncNote = `Saved in clients (auth sync skipped: ${authErr?.message || 'error'}).`;
-          }
-        }
       }
 
       if (body.feature_flags && typeof body.feature_flags === 'object') {
@@ -286,16 +567,27 @@ export default function createCoreCrmRoutes(supabase) {
         .update(updates)
         .eq('id', id)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (updErr) return res.status(500).json({ ok: false, error: updErr.message });
-      return res.json({ ok: true, client: updated, auth_sync_note: authSyncNote, message: 'Seller details updated & saved.' + (authSyncNote ? ' ' + authSyncNote : '') });
+      await logAuditEvent(supabase, {
+        actor_id: req.user?.id,
+        actor_email: req.user?.email,
+        actor_role: 'admin',
+        client_id: id,
+        action: 'admin_edit_client',
+        target_type: 'client',
+        target_id: id,
+        details: { updated_fields: Object.keys(updates) },
+      });
+      return res.json({ ok: true, client: updated, message: 'Seller details updated & saved.' });
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
   });
 
   router.delete('/admin/clients/:id', async (req, res) => {
+    await logAuditEvent(supabase, { actor_id: req.user?.id, actor_email: req.user?.email, actor_role: 'admin', client_id: req.params.id, action: 'delete_client', target_type: 'client', target_id: req.params.id });
     try {
       const { id } = req.params;
       const mode = String(req.query.mode || 'hard').toLowerCase();
@@ -484,7 +776,7 @@ export default function createCoreCrmRoutes(supabase) {
           status,
         })
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
@@ -575,7 +867,7 @@ export default function createCoreCrmRoutes(supabase) {
           status: 'sent',
         })
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
@@ -606,7 +898,7 @@ export default function createCoreCrmRoutes(supabase) {
         .select('*')
         .eq('id', id)
         .eq('client_id', clientId)
-        .single();
+        .maybeSingle();
 
       if (qErr || !quote) {
         return res.status(404).json({ ok: false, error: 'Quotation not found' });
@@ -636,7 +928,7 @@ export default function createCoreCrmRoutes(supabase) {
           status: 'sent',
         })
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (invErr) return res.status(500).json({ ok: false, error: invErr.message });
 
@@ -705,7 +997,7 @@ export default function createCoreCrmRoutes(supabase) {
           status: 'invited',
         })
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
       return res.status(201).json({ ok: true, member: data });
@@ -729,7 +1021,7 @@ export default function createCoreCrmRoutes(supabase) {
         .eq('id', id)
         .eq('client_id', clientId)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
       return res.json({ ok: true, member: data });
@@ -750,7 +1042,7 @@ export default function createCoreCrmRoutes(supabase) {
         .eq('id', id)
         .eq('client_id', clientId)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
       return res.json({ ok: true, lead: data });
@@ -812,7 +1104,7 @@ export default function createCoreCrmRoutes(supabase) {
           status: 'pending',
         })
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
@@ -847,7 +1139,7 @@ export default function createCoreCrmRoutes(supabase) {
         .eq('id', id)
         .eq('client_id', clientId)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error) return res.status(500).json({ ok: false, error: error.message });
 
@@ -1005,7 +1297,7 @@ export default function createCoreCrmRoutes(supabase) {
         supabase
           .from('webhook_logs')
           .select('client_id,provider,status,error_message,http_status,token_hint,created_at')
-          .in('provider', ['bs_sangnex', 'indiamart', 'tradeindia', 'justdial', 'whatsapp'])
+          .in('provider', ['bs_sangnex', 'indiamart'])
           .order('created_at', { ascending: false })
           .limit(200),
       ]);
@@ -1048,7 +1340,6 @@ export default function createCoreCrmRoutes(supabase) {
 
         const bs = m.bs_sangnex;
         const im = m.indiamart;
-        const jd = m.justdial;
         const wa = m.whatsapp;
         const waCreds = wa?.credentials || {};
 
@@ -1065,7 +1356,8 @@ export default function createCoreCrmRoutes(supabase) {
             enabled: Boolean(bs?.is_enabled),
             has_token: Boolean(bs?.webhook_token),
             token_hint: maskTokenHint(bs?.webhook_token),
-            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
+            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhooks/bssangnex/<TOKEN>',
+            header_webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
           },
           tradeindia: {
             enabled: Boolean(ti?.is_enabled),
@@ -1074,15 +1366,11 @@ export default function createCoreCrmRoutes(supabase) {
           },
           indiamart: {
             enabled: Boolean(im?.is_enabled),
+            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhooks/indiamart/<TOKEN>',
+            alias_webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
             has_token: Boolean(im?.webhook_token),
             token_hint: maskTokenHint(im?.webhook_token),
             webhook_url: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
-          },
-          justdial: {
-            enabled: Boolean(jd?.is_enabled),
-            has_token: Boolean(jd?.webhook_token),
-            token_hint: maskTokenHint(jd?.webhook_token),
-            webhook_url: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
           },
           whatsapp: {
             enabled: Boolean(wa?.is_enabled),
@@ -1112,24 +1400,13 @@ export default function createCoreCrmRoutes(supabase) {
         .select('client_id,is_enabled,webhook_token')
         .eq('client_id', clientId)
         .eq('provider', provider)
-        .single();
+        .maybeSingle();
 
-      const labelMap = {
-        indiamart: 'IndiaMART',
-        tradeindia: 'TradeIndia',
-        justdial: 'Justdial',
-        whatsapp: 'WhatsApp',
-        bs_sangnex: 'BS SANGNEX',
-      };
-      const urlMap = {
-        indiamart: 'https://akd-saas-backend.onrender.com/api/webhook/indiamart',
-        tradeindia: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
-        justdial: 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync',
-        whatsapp: 'https://akd-saas-backend.onrender.com/api/webhooks/whatsapp',
-        bs_sangnex: 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex',
-      };
-      const label = labelMap[provider] || provider.toUpperCase();
-      const webhookUrl = urlMap[provider] || 'https://akd-saas-backend.onrender.com/api/webhooks/connector-sync';
+      const label = provider === 'indiamart' ? 'IndiaMART' : 'BS SANGNEX';
+      const webhookUrl =
+        provider === 'indiamart'
+          ? 'https://akd-saas-backend.onrender.com/api/webhook/indiamart'
+          : 'https://akd-saas-backend.onrender.com/api/webhook/bssangnex';
 
       if (!row) {
         await logWebhookEvent(supabase, {
@@ -1185,7 +1462,7 @@ export default function createCoreCrmRoutes(supabase) {
         .select('*')
         .eq('client_id', clientId)
         .eq('provider', 'tradeindia')
-        .single();
+        .maybeSingle();
 
       if (!ti || !ti.is_enabled) {
         return res.json({ ok: false, error: 'TradeIndia is not enabled for this seller.' });
@@ -1419,7 +1696,7 @@ export default function createCoreCrmRoutes(supabase) {
             })
             .eq('id', existingClient.id)
             .select('id,company_name,plan_tier')
-            .single();
+            .maybeSingle();
           if (uErr) return res.status(500).json({ ok: false, error: uErr.message });
           liveClient = upd;
         } else {
@@ -1435,7 +1712,7 @@ export default function createCoreCrmRoutes(supabase) {
               supplier_details: { email, phone: phone || '' },
             })
             .select('id,company_name,plan_tier')
-            .single();
+            .maybeSingle();
           if (iErr) return res.status(500).json({ ok: false, error: iErr.message });
           liveClient = ins;
         }
@@ -1477,7 +1754,7 @@ export default function createCoreCrmRoutes(supabase) {
           })
           .eq('id', id)
           .select('id,buyer_name,client_id,product_name')
-          .single();
+          .maybeSingle();
 
         if (error) return res.status(500).json({ ok: false, error: error.message });
         return res.json({
@@ -1491,6 +1768,107 @@ export default function createCoreCrmRoutes(supabase) {
     } catch (err) {
       return res.status(500).json({ ok: false, error: err.message });
     }
+  });
+
+
+  // -------------------------------------------------------
+  // NEW: SELLER AI ASSISTANT & KNOWLEDGE BASE SETTINGS
+  // -------------------------------------------------------
+  router.get('/ai-settings', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      if (!clientId) return res.status(400).json({ ok: false, error: 'Missing client_id' });
+      const { data, error } = await supabase
+        .from('clients')
+        .select('id,company_name,ai_settings')
+        .eq('id', clientId)
+        .maybeSingle();
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, ai_settings: data?.ai_settings || { auto_reply_enabled: true, max_replies_per_lead: 6, knowledge_base: '', faqs: '', guardrails: '', default_language: 'auto' } });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  router.patch('/ai-settings', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      if (!clientId) return res.status(400).json({ ok: false, error: 'Missing client_id' });
+      const b = req.body || {};
+      const clean = {
+        auto_reply_enabled: typeof b.auto_reply_enabled === 'boolean' ? b.auto_reply_enabled : true,
+        max_replies_per_lead: Math.max(1, Math.min(Number(b.max_replies_per_lead || 6), 15)),
+        default_language: String(b.default_language || 'auto').slice(0, 60),
+        knowledge_base: String(b.knowledge_base || '').slice(0, 6000),
+        faqs: String(b.faqs || '').slice(0, 4000),
+        guardrails: String(b.guardrails || '').slice(0, 2000),
+        updated_at: new Date().toISOString(),
+      };
+      const { data, error } = await supabase
+        .from('clients')
+        .update({ ai_settings: clean })
+        .eq('id', clientId)
+        .select('id,ai_settings')
+        .maybeSingle();
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      await logAuditEvent(supabase, {
+        actor_id: req.user?.id,
+        actor_email: req.user?.email,
+        actor_role: req.userRole,
+        client_id: clientId,
+        action: 'update_ai_settings',
+        target_type: 'client',
+        target_id: clientId,
+      });
+      return res.json({ ok: true, ai_settings: data?.ai_settings || clean });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // 1-Click Human Intervention: Pause / Resume AI on a specific lead
+  router.patch('/leads/:id/ai-status', async (req, res) => {
+    try {
+      const clientId = getClientId(req);
+      const { id } = req.params;
+      if (!clientId || !id) return res.status(400).json({ ok: false, error: 'Missing client_id or lead id' });
+      const updates = {};
+      if (typeof req.body?.ai_paused === 'boolean') updates.ai_paused = req.body.ai_paused;
+      if (typeof req.body?.needs_human === 'boolean') updates.needs_human = req.body.needs_human;
+      const { data, error } = await supabase
+        .from('leads')
+        .update(updates)
+        .eq('id', id)
+        .eq('client_id', clientId)
+        .select('id,ai_paused,needs_human,ai_reply_count')
+        .maybeSingle();
+      if (error) return res.status(500).json({ ok: false, error: error.message });
+      return res.json({ ok: true, lead: data });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  // Admin AI & Meta Connector Health
+  router.get('/admin/ai-health', async (_req, res) => {
+    return res.json({
+      ok: true,
+      providers: {
+        ai_gemini: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+        ai_groq: Boolean(String(process.env.GROQ_API_KEY || '').trim()),
+        ai_openrouter: Boolean(String(process.env.OPENROUTER_API_KEY || '').trim()),
+        ai_mistral: Boolean(String(process.env.MISTRAL_API_KEY || '').trim()),
+        ai_cohere: Boolean(String(process.env.COHERE_API_KEY || '').trim()),
+        ai_huggingface: Boolean(String(process.env.HF_API_KEY || process.env.HUGGINGFACE_API_KEY || '').trim()),
+        meta_whatsapp: Boolean(
+          String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim() &&
+          String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim() &&
+          String(process.env.WHATSAPP_VERIFY_TOKEN || process.env.META_VERIFY_TOKEN || '').trim()
+        ),
+        meta_hmac_lock: Boolean(String(process.env.WHATSAPP_APP_SECRET || '').trim()),
+      },
+      checked_at: new Date().toISOString(),
+    });
   });
 
   return router;
